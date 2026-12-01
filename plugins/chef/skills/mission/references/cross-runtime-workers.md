@@ -76,6 +76,66 @@ export CHEF_WORKERS_MODE=native
 
 고정 리뷰가 quota·도구·인증 문제로 실행되지 않으면 다른 서비스에 넘기지 않고 실패 이유를 보고한다. 주기적인 모델 재호출로 기다리지 않는다. 독립 리뷰는 같은 서비스에서도 새 맥락을 유지한다. 선택된 정책과 최종 허용 목록은 접수 시 작업에 저장하며, 설정 변경이나 rate-limit 대체로 진행 중 작업의 범위를 넓히지 않는다. 후속 작업의 `previous` 런타임도 새 정책에서 허용될 때만 재개 후보가 된다.
 
+## 여러 계정과 우선순위
+
+Claude·Codex·Grok 모두 런타임 하나에 여러 계정 프로필을 등록할 수 있다. 등록은 개인 `~/.chef/config.json`의
+`workers.profiles`에서만 한다. 프로젝트·요청에는 로그인 경로를 등록하지 않고 안정적인 프로필 ID를 참조한다.
+아래는 가상의 계정 이름과 경로를 사용하는 예다. 인증정보는 CLI에서 각 로그인 공간에 직접 설정한다.
+
+```json
+{
+  "workers": {
+    "profiles": {
+      "claude-primary": {"runtime": "claude", "priority": 10},
+      "claude-spare": {"runtime": "claude", "profileDir": "~/.config/chef-accounts/claude-spare", "priority": 100},
+      "codex-primary": {"runtime": "codex", "priority": 10},
+      "codex-spare": {"runtime": "codex", "profileDir": "~/.config/chef-accounts/codex-spare", "priority": 100},
+      "grok-primary": {"runtime": "grok", "priority": 10},
+      "grok-spare": {"runtime": "grok", "profileDir": "~/.config/chef-accounts/grok-spare", "priority": 100}
+    }
+  }
+}
+```
+
+`priority`는 0~1000000 정수이며 생략하면 100이다. 작은 값부터 사용한다. 역할·도구·허용 범위와 인증을 충족하는
+가장 높은 우선순위 계층을 먼저 고른 다음, 기존 품질·부하 기준으로 런타임을 고르고 같은 런타임의 계정끼리
+부하와 순환 순서로 분산한다. 한 런타임에 계정을 많이 등록해도 그 런타임의 배정 비중은 늘지 않는다.
+우선 계정이 바쁘다는 이유만으로 하위 계층을 쓰거나 동시 실행 상한을 추가하지 않는다.
+
+`profileDir`는 절대 경로 또는 `~/`로 시작하는 경로이며 Chef가 홈을 확장한다. 생략하면 등록 시점의 기본 로그인
+공간을 작업 접수 때 고정한다. Claude의 unset 기본 경로는 그대로 보존한다. 실행 어댑터는 각각
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`을 자식 프로세스에만 적용하고 상속한 인증 override는 제거한다.
+로그인 확인·작업 전 probe·실제 실행·사용량 수집은 같은 바인딩을 사용한다. 각 프로필에도 필요한 CLI 설정·훅
+신뢰를 준비해야 하며, 기존 로그인이나 설정 파일을 다른 계정 폴더에 복사하지 않는다.
+
+프로필을 하나도 등록하지 않으면 기존 단일 계정 동작을 유지한다. 일부 런타임만 등록하면 나머지는
+`codex-default` 같은 `<runtime>-default` ID로 기존 기본 계정을 유지한다. 이름 충돌은 설정 오류다.
+같은 로그인 공간 또는 CLI에서 관찰한 동일 계정 ID는 중복 용량으로 세지 않는다. 계정 ID를 관찰할 수 없는
+형식은 로그인 공간 기준으로 구분하며 다른 폴더의 동일 계정 여부를 추측하지 않는다. 기록에는 계정 ID의 해시만 보관한다.
+
+계정 범위는 전역·프로젝트·요청의 `allowedProfiles`와 현재 역할의 `roleRouting.<역할>.allowedProfiles`를
+교집합으로 제한한다. 각 목록은 비어 있지 않은 등록 프로필 ID 배열이다. 상위 요청으로 제외 계정을 다시
+허용할 수 없다. 역할 규칙에는 `{"runtime":"claude","profile":"claude-primary"}`처럼 계정을 고정하거나
+`profile: "auto"`로 우선순위를 따르게 한다. 요청 최상위 `profile`, `--profile <ID|auto>`, 반복 가능한
+`--allowed-profile <ID>`도 지원한다. 계정 고정은 런타임·허용 목록과 일치해야 하며 사용할 수 없으면 실패한다.
+프로필 설정 오류나 경로 형식 오류를 인증 실패로 숨겨 대체 계정을 고르지 않는다.
+
+인증이 작업 시작 전에 실패했거나 작업 전 probe가 명확한 한도 초과를 반환하면, 변경이 없고 자식이 정리된
+경우에만 저장된 범위의 다음 계정으로 전환한다. 같은 런타임의 다른 계정도 후보가 된다. 한 요청에서 같은
+프로필과 관찰된 계정을 반복 시도하지 않는다. 한도 backoff는 계정별이며 정상 계정을 함께 차단하지 않는다.
+실행 중 실패·타임아웃·부분 변경은 자동으로 다른 계정에서 재실행하지 않는다.
+
+`previous`가 있는 계정 작업은 원래 프로필·로그인 바인딩을 유지한다. 사용할 수 없거나 계정이 바뀌면
+명시적인 새 독립 작업을 요구하며, 기존 세션 ID를 다른 계정에 전달하지 않는다. 독립 리뷰는 이전 세션을
+재개하지 않고 새 우선순위를 따른다. 우선 계정이 회복되면 다음 새 작업부터 다시 우선한다.
+접수한 작업의 프로필·우선순위·허용 범위는 전역 설정을 바꿔도 바뀌지 않는다.
+
+`dispatch`의 native 실행은 현재 호스트와 런타임·로그인 공간이 모두 일치할 때만 사용한다. 같은 Claude끼리라도
+프로필이 다르면 별도 CLI로 실행한다. `mode: native`는 등록 계정 중 현재 호스트의 로그인 공간만 허용한다.
+`worker run`은 이 계정의 CLI를 감독 실행한다. 응답 `route.profile`, `route.priority`, `route.reason`,
+`allowedProfiles`로 실제 선택을 확인하며, 상위 계층을 건너뛰면 `route.higherPriorityUnavailable`에 사유를 남긴다.
+Hermes native의 기존 backend 설정은 이 공통 워커 계정 정책과 별개다.
+
 ## 파견 계약
 
 승인된 단위를 파견할 때는 `chef worker run <단위> --role <역할> --runtime <런타임> --session <현재 세션 ID> --request-id <작업 ID>`를 쓴다. 구현 파일은 브리프 `files`의 기존 파일 하나 또는 정확한 프로젝트 상대 경로의 JSON 배열에서 읽는다. 배열은 승인된 새 파일도 담을 수 있다. `--file`로 그 범위 안의 파일만 선택할 수 있다. `--input-path`는 추가 읽기 경로, `--previous`는 같은 방식으로 실행한 역할의 후속 작업, `--prompt`는 해당 파견에 필요한 추가 지시를 전달한다. 검증 역할에는 등록된 계획 파일 경로와 해시를 연결한다. 독립 리뷰는 최신 통과 receipt에 묶인다. `--record-review`를 지정하면 응답의 `reviewRecord.status`로 기록 성공·대기·차단을 확인할 수 있다. 감독 프로세스가 결과 수집 뒤 중단됐으면 동일한 `worker run` 요청을 다시 보내 기록을 이어간다.

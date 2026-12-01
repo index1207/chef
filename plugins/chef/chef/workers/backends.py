@@ -17,6 +17,7 @@ from chef.infrastructure.storage import atomic_write_text, make_private_director
 from chef.locations import PLUGIN_ROOT
 from chef.runtimes.hermes import claude
 from chef.runtimes.hermes.workers import extra_arguments
+from chef.runtimes import accounts
 from chef.workers import context, edits, observations, process
 
 RUNTIMES = ("claude", "grok", "codex")
@@ -25,14 +26,26 @@ ALIASES = {"research": "researcher", "implement": "dev-medium", "implementSmall"
 ROLES = ("researcher", "dev-small", "dev-medium", "verifier", "code-reviewer", "reviewer-small")
 
 
-class RateLimited(RuntimeError):
-    """A recognized quota failure from a reaped pre-work probe, safe to reroute."""
+class BeforeWorkFailure(RuntimeError):
+    """A confirmed failure before the assigned work, safe to consider rerouting."""
 
     def __init__(self, runtime, evidence):
         self.runtime = runtime
         self.before_work = True
         self.evidence = evidence
-        super().__init__(evidence.get("error") or runtime + " quota exhausted before work")
+        super().__init__(evidence.get("error") or runtime + " unavailable before work")
+
+
+class RateLimited(BeforeWorkFailure):
+    """A recognized quota failure from a reaped pre-work probe."""
+
+
+class AccountChanged(ValueError):
+    """A saved account binding no longer identifies the dispatched account."""
+
+
+class AccountUnavailable(BeforeWorkFailure):
+    """Authentication failed before the worker probe or task was started."""
 
 
 def role_name(role):
@@ -40,7 +53,7 @@ def role_name(role):
     return ALIASES.get(role, role)
 
 
-def environment(runtime, cwd):
+def environment(runtime, cwd, settings=None):
     env = child_env(cwd)
     for key in ("CHEF_HERMES_WORKER", context.ENV, "GROK_SESSION_ID", "GROK_HOOK_EVENT",
                 "GROK_WORKSPACE_ROOT", "CLAUDE_PROJECT_DIR", "CLAUDE_ENV_FILE", "CLAUDE_PLUGIN_ROOT",
@@ -48,6 +61,8 @@ def environment(runtime, cwd):
                 "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
                 "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
         env.pop(key, None)
+    if settings and settings.get("activeProfile") is not None:
+        env = accounts.apply(env, settings["activeProfile"])
     return env
 
 
@@ -102,11 +117,13 @@ def auth(runtime, cwd, settings=None):
     path = shutil.which(runtime)
     if not path:
         raise ValueError(runtime + " CLI is not on PATH")
-    env = environment(runtime, cwd)
+    env = environment(runtime, cwd, settings)
+    status = ""
     if runtime == "claude":
         # Preserve only the subscription account in the operator's selected home.
         result = process.run([path, "auth", "status", "--json"], "", cwd=cwd, env=env, timeout=20)
         value = json.loads(result.stdout)
+        status = result.stdout
         if result.returncode or value.get("loggedIn") is not True or value.get("authMethod") != "claude.ai":
             raise ValueError("Claude subscription login is required")
         version = process.run([path, "--version"], "", cwd=cwd, env=env, timeout=20)
@@ -131,8 +148,20 @@ def auth(runtime, cwd, settings=None):
         replies = {row.get("id"): row for row in events(result.stdout)}
         if "result" not in replies.get(1, {}) or "result" not in replies.get(2, {}):
             raise ValueError("Grok cached subscription login is required")
+        if settings.get("activeProfile") is not None:
+            who = process.run([path, "whoami", "--format", "json"], "", cwd=cwd, env=env, timeout=20)
+            account = json.loads(who.stdout)
+            if who.returncode or not isinstance(account, dict) or account.get("isAuthenticated") is not True:
+                raise ValueError("Grok selected account login is required")
+            status = who.stdout
     else:
         raise ValueError("unsupported worker runtime")
+    if settings.get("activeProfile") is not None:
+        profile = settings["activeProfile"]
+        observed = accounts.identity(runtime, env, status) or accounts.location_key(profile)
+        if profile.get("accountKey") and profile["accountKey"] != observed:
+            raise AccountChanged("selected worker account changed after routing")
+        profile["accountKey"] = observed
     return path
 
 
@@ -148,18 +177,28 @@ def tools_for(role):
 def candidates(adapter, cwd, role, *, native=None, host_tools=(), allowed_runtimes=RUNTIMES):
     settings = {**adapter.get("workers", {}), "projectRoles": adapter.get("roles", {})}
     result = []
-    for runtime in RUNTIMES:
+    definitions = settings.get("resolvedProfiles")
+    entries = [(None, {"runtime": runtime}) for runtime in RUNTIMES] if definitions is None else list(definitions.items())
+    for name, profile in entries:
+        runtime = profile["runtime"]
         if runtime not in allowed_runtimes:
             continue
         item = {"runtime": runtime, "available": False, "roles": [role, role_name(role), "chef:" + role_name(role)],
                 "tools": tools_for(role), "capabilities": tools_for(role), "model": "", "effort": ""}
+        active = {**profile} if name is not None else None
+        selected_settings = {**settings, "activeProfile": active} if active is not None else settings
+        use_native = runtime == native and (active is None or accounts.native(active))
+        if active is not None:
+            item.update(profile=name, priority=active["priority"], binding=active, native=use_native)
         try:
             config = role_config(runtime, role, settings)
-            if runtime == native:
+            if use_native:
                 item["tools"] = list(host_tools)
                 item["capabilities"] = list(host_tools)
+                if active is not None:
+                    auth(runtime, cwd, selected_settings)
             else:
-                auth(runtime, cwd, settings)
+                auth(runtime, cwd, selected_settings)
                 if runtime == "claude":
                     item["tools"] = [tool for tool in item["tools"] if tool not in ("PowerShell", "apply_patch")]
                     item["capabilities"] = list(item["tools"])
@@ -170,6 +209,8 @@ def candidates(adapter, cwd, role, *, native=None, host_tools=(), allowed_runtim
                     item["capabilities"] = list(item["tools"])
             item.update(available=True, model=config["model"], effort=config["effort"])
             item["policy"] = role_policy(config)
+            if active is not None:
+                item["accountKey"] = active["accountKey"]
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             item["error"] = str(exc)
         result.append(item)
@@ -326,7 +367,14 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
     if resumed:
         uuid.UUID(resumed)
     config.update(session=resumed or str(uuid.uuid4()), resume=bool(resumed))
-    executable = auth(runtime, cwd, settings)
+    try:
+        executable = auth(runtime, cwd, settings)
+    except AccountChanged:
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if settings.get("activeProfile") is None:
+            raise
+        raise AccountUnavailable(runtime, {"errorCode": "account_unavailable", "error": str(error)}) from error
     durable_directory = Path(context_dir)
     make_private_directory(durable_directory)
     temporary = tempfile.TemporaryDirectory(prefix="chef-grok-hook-") if runtime == "grok" else None
@@ -339,7 +387,7 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
             "cancelPath": str(owner.get("cancelPath") or durable_directory / "cancel.json")}
     context_path.write_text(json.dumps(data), encoding="utf-8")
     context_path.chmod(0o600)
-    env = python_environment({**environment(runtime, cwd), context.ENV: str(context_path)},
+    env = python_environment({**environment(runtime, cwd, settings), context.ENV: str(context_path)},
                              cache_root=directory / "interpreters")
     active_path = Path(owner["state"]) / "ACTIVE"
     protected = active_path.read_bytes()

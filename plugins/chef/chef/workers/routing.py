@@ -31,7 +31,83 @@ def role_name(value):
     return value
 
 
+def candidate_key(value):
+    return value.get("runtime"), value.get("profile")
+
+
 def select(candidates, *, role, required_tools=(), jobs=(), quality=(), previous=None,
+           independent=False, cursor=0, condition=""):
+    """Select a priority tier, then a runtime, then one account of that runtime.
+
+    Account counts do not weight service choice. A valid continuation stays on
+    its original account before priority is considered. Legacy candidates keep
+    their original routing and return shape.
+    """
+    if not isinstance(candidates, (list, tuple)):
+        raise ValueError("worker candidates must be an array")
+    if not any(isinstance(row, dict) and row.get("profile") is not None for row in candidates):
+        return _select_runtime(candidates, role=role, required_tools=required_tools, jobs=jobs,
+                               quality=quality, previous=previous, independent=independent,
+                               cursor=cursor, condition=condition)
+    role = role_name(role)
+    if (not isinstance(required_tools, (list, tuple, set))
+            or any(not isinstance(tool, str) or not tool for tool in required_tools)
+            or type(cursor) is not int or cursor < 0):
+        raise ValueError("invalid worker selection arguments")
+    eligible, seen = [], set()
+    for row in candidates:
+        if (not isinstance(row, dict) or row.get("runtime") not in RUNTIMES
+                or not isinstance(row.get("profile"), str) or not row["profile"]
+                or type(row.get("priority", 100)) is not int
+                or not isinstance(row.get("roles", []), (list, tuple))
+                or not isinstance(row.get("tools", []), (list, tuple))):
+            raise ValueError("invalid account candidate")
+        key = candidate_key(row)
+        if key in seen:
+            raise ValueError("duplicate eligible worker profile")
+        seen.add(key)
+        if (row.get("available") is True and role in {role_name(item) for item in row.get("roles", [])}
+                and set(required_tools).issubset(row.get("tools", []))):
+            eligible.append(row)
+    if not eligible:
+        raise ValueError("no available worker satisfies the role and required tools")
+    if isinstance(previous, dict) and not independent:
+        original = next((row for row in eligible if candidate_key(row) == candidate_key(previous)
+                         and row.get("accountKey") == previous.get("accountKey")), None)
+        if original is not None:
+            return {"runtime": original["runtime"], "profile": original["profile"],
+                    "priority": original.get("priority", 100),
+                    "reason": "continue the eligible original account", "fresh": False}
+    priority = min(row.get("priority", 100) for row in eligible)
+    tier = [row for row in eligible if row.get("priority", 100) == priority]
+    # Collapse observed account aliases and duplicate directory bindings.
+    distinct = {}
+    for row in tier:
+        distinct.setdefault((row["runtime"], row.get("accountKey") or row["profile"]), row)
+    tier = list(distinct.values())
+    runtime_count = len({row["runtime"] for row in tier})
+    representatives = []
+    for runtime in RUNTIMES:
+        pool = [row for row in tier if row["runtime"] == runtime]
+        if not pool:
+            continue
+        loads = {row["profile"]: sum(job.get("status") in ACTIVE
+                 and ((job.get("route") or {}).get("accountKey") == row.get("accountKey")
+                      if row.get("accountKey") else candidate_key(job.get("route") or {}) == candidate_key(row))
+                 for job in jobs) for row in pool}
+        minimum = min(loads.values())
+        tied = sorted((row for row in pool if loads[row["profile"]] == minimum), key=lambda row: row["profile"])
+        representatives.append(tied[(cursor // runtime_count) % len(tied)])
+    runtime_order = [row["runtime"] for row in representatives]
+    service_cursor = RUNTIMES.index(runtime_order[cursor % len(runtime_order)])
+    routed = _select_runtime(representatives, role=role, required_tools=required_tools, jobs=jobs,
+                             quality=quality, independent=True, cursor=service_cursor, condition=condition)
+    chosen = next(row for row in representatives if row["runtime"] == routed["runtime"])
+    return {**routed, "profile": chosen["profile"], "priority": priority,
+            "reason": f"profile priority {priority}; " + routed["reason"]}
+
+
+def _select_runtime(candidates, *, role, required_tools=(), jobs=(), quality=(), previous=None,
            independent=False, cursor=0, condition=""):
     """Select an eligible candidate and explain the observed choice.
 

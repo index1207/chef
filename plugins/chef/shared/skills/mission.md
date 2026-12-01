@@ -55,6 +55,8 @@ Claude·Codex·Grok 미션은 [공통 워커 계약](../../skills/mission/refere
 
 허용 서비스 `workers.runtimes`와 역할별 고정 `workers.roleRouting`도 공통 워커 계약을 따른다. “Grok 제외”, “리뷰는 Claude 고정” 같은 선택은 미션의 이후 요청에 해당 필드를 유지한다. 첫 리뷰와 재리뷰는 각각 `code-reviewer`·`reviewer-small` 규칙을 확인한다. 명시적 선택이 없으면 요청에 허용 목록·규칙의 기본값을 임의로 넣지 않는다. 고정 리뷰가 실행되지 않으면 다른 서비스로 바꾸지 않고 이유를 보고한다. 잘못된 설정·허용 목록·모드·역할 고정의 충돌은 파견 전에 수정하며 독립 리뷰의 새 맥락을 유지한다.
 
+여러 계정이 등록돼 있으면 공통 워커 계약의 `profiles`·`priority`·`allowedProfiles`·계정 고정을 적용한다. 우선 계정이 사용 가능하면 새 작업에 먼저 쓰고, 후속 세션은 원래 계정으로 재개한다. 계정 경로나 인증정보를 프로젝트·요청에 복사하지 않는다.
+
 현재 세션에만 등록된 역할이나 도구가 필요하면 `worker dispatch`를 쓴다. `native: true`이면 반환된 `actualRole`과 `brief`로 native 역할 도구를 호출하고 `native-result`로 수집한다. `worker wait`는 지정된 작업의 로컬 상태를 기다린다. 작업 완료·리뷰 기록·미션 단위 완료는 각 결과에서 확인하고 오류·취소·`needs-inspection`은 공통 워커 계약의 복구 절차를 따른다.
 
 ## 0. 어댑터 읽기

@@ -217,16 +217,27 @@ class Store:
                 quality=state["quality"], previous=previous or request.get("previous"),
                 independent=independent or request.get("independent", False), cursor=state["cursor"],
                 condition=request.get("condition", ""))
-            selected = next(item for item in candidates if item["runtime"] == route["runtime"] and item.get("available") is True)
+            selected = next(item for item in available if routing.candidate_key(item) == routing.candidate_key(route)
+                            and item.get("available") is True)
             route["policy"] = selected.get("policy", "")
             route["model"] = selected.get("model")
             route["effort"] = selected.get("effort")
             route["profile"] = selected.get("profile")
+            for field in ("binding", "accountKey", "native"):
+                if field in selected:
+                    route[field] = copy.deepcopy(selected[field])
+            if route.get("profile"):
+                unavailable = [{"profile": item["profile"],
+                                "reason": item.get("error") or item.get("unavailableReason") or "required capabilities unavailable"}
+                               for item in available if item.get("profile")
+                               and item.get("priority", 100) < selected.get("priority", 100)]
+                if unavailable:
+                    route["higherPriorityUnavailable"] = unavailable
             job = {"key": key, "token": secrets.token_hex(16), "request": request, "route": route,
                    "status": "reserved", "pid": os.getpid(), "processStart": process_start(os.getpid()),
                    "createdAt": now(), "updatedAt": now(), "cancelRequested": False}
             state["jobs"][key] = job
-            state["cursor"] = (routing.RUNTIMES.index(route["runtime"]) + 1) % len(routing.RUNTIMES)
+            state["cursor"] = state["cursor"] + 1 if route.get("profile") else (routing.RUNTIMES.index(route["runtime"]) + 1) % len(routing.RUNTIMES)
             self._write(state)
             return {**copy.deepcopy(job), "created": True}
 
@@ -235,10 +246,13 @@ class Store:
         result = []
         for candidate in candidates:
             runtime = candidate.get("runtime")
-            health = state["serviceHealth"].get(self._health_key(runtime, candidate.get("profile")), {})
+            health = state["serviceHealth"].get(self._health_key(runtime, candidate.get("accountKey") or candidate.get("profile")), {})
             available = (candidate.get("available") is True and runtime not in exclude
+                         and routing.candidate_key(candidate) not in exclude
                          and health.get("retryAfter", 0) <= clock)
-            result.append({**candidate, "available": available})
+            result.append({**candidate, "available": available,
+                           **({"unavailableReason": "observed account rate-limit backoff"}
+                              if health.get("retryAfter", 0) > clock else {})})
         return result
 
     def _health_key(self, runtime, profile=None):
@@ -299,11 +313,15 @@ class Store:
             if job["status"] != "running" or job["cancelRequested"]:
                 raise ValueError("only the active noncancelled worker may reroute")
             history = job.get("attemptHistory", [])
-            tried = {attempt["route"]["runtime"] for attempt in history} | {job["route"]["runtime"]} | set(exclude)
+            tried = {routing.candidate_key(attempt["route"]) for attempt in history} | {routing.candidate_key(job["route"])} | set(exclude)
+            tried_accounts = {route["accountKey"] for route in [job["route"], *(item["route"] for item in history)]
+                              if route.get("accountKey")}
             job["attemptHistory"] = [*history, {"route": job["route"], "evidence": copy.deepcopy(evidence), "endedAt": now()}]
             job["updatedAt"] = now()
             request = job["request"]
             available = self._healthy_candidates(state, candidates, exclude=tried)
+            available = [{**item, "available": item.get("available") is True and item.get("accountKey") not in tried_accounts}
+                         for item in available]
             try:
                 route = routing.select(available, role=request["role"],
                     required_tools=request.get("requiredTools", ()), jobs=list(state["jobs"].values()),
@@ -312,12 +330,15 @@ class Store:
             except ValueError:
                 self._write(state)
                 raise
-            selected = next(item for item in available if item["runtime"] == route["runtime"])
+            selected = next(item for item in available if routing.candidate_key(item) == routing.candidate_key(route))
             route.update({field: selected.get(field) for field in ("policy", "model", "effort", "profile")})
+            for field in ("binding", "accountKey", "native"):
+                if field in selected:
+                    route[field] = copy.deepcopy(selected[field])
             job.update(route=route, updatedAt=now())
-            if route["runtime"] == request["ownerRuntime"]:
+            if route.get("native", route["runtime"] == request["ownerRuntime"] and not request.get("managedExecution")):
                 job["status"] = "reserved"
-            state["cursor"] = (routing.RUNTIMES.index(route["runtime"]) + 1) % len(routing.RUNTIMES)
+            state["cursor"] = state["cursor"] + 1 if route.get("profile") else (routing.RUNTIMES.index(route["runtime"]) + 1) % len(routing.RUNTIMES)
             self._write(state)
             return copy.deepcopy(job)
 

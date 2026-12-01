@@ -21,8 +21,8 @@ from chef.mission import unit_contracts
 from chef.mission.contracts import StateError, UNIT_HEADER, UNITS_FILE
 from chef.mission.storage import read_table, require_unit
 from chef.verification.contracts import VerificationError
-from chef.workers import backends, policy, review_results
-from chef.workers.routing import role_name
+from chef.workers import backends, policy, profiles, review_results
+from chef.workers.routing import candidate_key, role_name
 from chef.workers.store import Store, request_identity
 from chef.verification.execution import process_owner_alive, process_start
 
@@ -256,6 +256,12 @@ def prepare(value):
     request["mode"] = resolved["mode"]
     request["allowedRuntimes"] = resolved["allowedRuntimes"]
     request["routingPolicy"] = {name: resolved[name] for name in ("runtimes", "roleRouting")}
+    request.pop("accountProfiles", None)
+    request.pop("allowedProfiles", None)
+    if "profiles" in resolved:
+        request["accountProfiles"] = resolved["profiles"]
+        request["allowedProfiles"] = resolved["allowedProfiles"]
+        request["routingPolicy"]["allowedProfiles"] = resolved["allowedProfiles"]
     request["unitContract"] = owner["unitContract"]
     role_key = requested_role if requested_role in ("audit", "research", "implement", "implementSmall", "verify", "review", "reviewSmall") else ROLE_KEYS[request["role"]]
     roles = adapter.get("roles", {})
@@ -312,7 +318,11 @@ def effective_roles(adapter, request):
 def available_candidates(adapter, request, owner):
     allowed = request.get("allowedRuntimes", list(RUNTIMES))
     native_runtime = None if request.get("managedExecution") else owner["runtime"]
-    candidates = backends.candidates({**adapter, "roles": effective_roles(adapter, request)},
+    worker_settings = dict(adapter.get("workers", {}))
+    if "accountProfiles" in request:
+        worker_settings["resolvedProfiles"] = {name: row for name, row in request["accountProfiles"].items()
+                                               if name in request["allowedProfiles"]}
+    candidates = backends.candidates({**adapter, "workers": worker_settings, "roles": effective_roles(adapter, request)},
                                     request["project"], request["role"],
                                     native=native_runtime, host_tools=request["hostTools"],
                                     allowed_runtimes=allowed)
@@ -320,10 +330,10 @@ def available_candidates(adapter, request, owner):
     for candidate in candidates:
         candidate.setdefault("roles", [request["role"]])
         candidate.setdefault("tools", candidate.get("capabilities", []))
-        if candidate["runtime"] == native_runtime:
+        if candidate.get("native", candidate["runtime"] == native_runtime):
             if request["actualRole"] not in request["hostRoles"]:
                 candidate.update(available=False, error="native role is not observed in the host role registry")
-            elif not candidate.get("available") and request["actualRole"] not in {"chef:" + name for name in ROLE_KEYS}:
+            elif not candidate.get("available") and not candidate.get("profile") and request["actualRole"] not in {"chef:" + name for name in ROLE_KEYS}:
                 candidate.update(available=True, tools=request["hostTools"],
                                  model="unknown", effort="unknown", policy="")
     return candidates
@@ -421,14 +431,20 @@ def dispatch(value, *, store=None, launch=None):
             if prior["request"].get(name) != request[name]:
                 raise ValueError("previous worker does not belong to this owner, unit and role")
         runtime = prior["route"]["runtime"]
-        candidate = next((item for item in candidates if item["runtime"] == runtime and item.get("available")), None)
+        candidate = next((item for item in candidates if candidate_key(item) == candidate_key(prior["route"])
+                          and item.get("available") and item.get("accountKey") == prior["route"].get("accountKey")), None)
+        if prior["route"].get("profile"):
+            if (candidate is None or (candidate.get("binding") or {}).get("profileDir")
+                    != (prior["route"].get("binding") or {}).get("profileDir")):
+                raise ValueError("original worker profile is unavailable or changed; start explicit independent work")
+            candidates = [candidate]
         session = prior.get("result", {}).get("session_id")
         prior_is_native = (attempt_directory(store, prior) / "native.json").is_file()
-        now_native = not request.get("managedExecution") and runtime == owner["runtime"]
+        now_native = profiles.is_native(candidate or {"runtime": runtime}, request, owner)
         if (candidate and prior_is_native == now_native
                 and prior["route"].get("policy", "") == candidate.get("policy", "") and session):
             request["resumeSession"] = text(session, "previous session")
-            previous = {"runtime": runtime}
+            previous = {name: prior["route"][name] for name in ("runtime", "profile", "accountKey") if name in prior["route"]}
     with FileLock(gate, "worker admission", timeout=10):
         existing = existing_submission(store, request, submission, source_intent=source_intent)
         if existing is not None:
@@ -443,7 +459,7 @@ def dispatch(value, *, store=None, launch=None):
         record = store.reserve(request, candidates, previous=previous,
                                independent=bool(request.get("independent", False)))
         directory = attempt_directory(store, record)
-        native = not request.get("managedExecution") and record["route"]["runtime"] == owner["runtime"]
+        native = profiles.is_native(record["route"], request, owner)
         if record.get("created"):
             atomic_write_json(directory / "request.json", request)
             if native:
@@ -531,7 +547,8 @@ def supervise(key, token, *, store=None):
         owner["cancelPath"] = str(directory / "cancel.json")
         if request.get("resumeSession"):
             previous = require_record(store, request["previous"])
-            if previous["route"]["runtime"] == record["route"]["runtime"]:
+            if (candidate_key(previous["route"]) == candidate_key(record["route"])
+                    and previous["route"].get("accountKey") == record["route"].get("accountKey")):
                 owner["resumeSession"] = request["resumeSession"]
         deadline = time.monotonic() + request["timeout"]
 
@@ -550,14 +567,17 @@ def supervise(key, token, *, store=None):
         tried = set()
         while True:
             runtime = record["route"]["runtime"]
-            tried.add(runtime)
+            tried.add(candidate_key(record["route"]))
             owner["expectedPolicy"] = record["route"].get("policy", "")
             run_directory = directory / "runs" / runtime
+            if record["route"].get("profile"):
+                run_directory /= record["route"]["profile"]
             make_private_directory(run_directory)
             try:
                 result = backends.run(runtime, request["role"], request["prompt"],
                                       cwd=request["project"], owner=owner,
-                                      settings={**adapter.get("workers", {}), "projectRoles": effective_roles(adapter, request)},
+                                      settings={**adapter.get("workers", {}), "projectRoles": effective_roles(adapter, request),
+                                                **({"activeProfile": record["route"]["binding"]} if record["route"].get("binding") else {})},
                                       timeout=max(1, int(deadline - time.monotonic())), context_dir=run_directory,
                                       cancelled=cancelled, on_start=started)
                 if result.get("errorCode") == "rate_limited":
@@ -565,11 +585,11 @@ def supervise(key, token, *, store=None):
                                "error": result.get("error", "worker reached the service rate limit")}
                     if result.get("retryAfter") is not None:
                         failure["retryAfter"] = result["retryAfter"]
-                    store.note_rate_limit(runtime, failure, profile=record["route"].get("profile"))
+                    store.note_rate_limit(runtime, failure, profile=record["route"].get("accountKey") or record["route"].get("profile"))
                 elif result.get("ok") is True:
-                    store.note_model_success(runtime, profile=record["route"].get("profile"))
+                    store.note_model_success(runtime, profile=record["route"].get("accountKey") or record["route"].get("profile"))
                 break
-            except backends.RateLimited as error:
+            except backends.BeforeWorkFailure as error:
                 if (not error.before_work or error.runtime != runtime or cancelled()
                         or snapshot(request["project"], request["files"]) != request["beforeFiles"]
                         or input_snapshot(request["project"], request["inputPaths"]) != request["before"]):
@@ -578,15 +598,18 @@ def supervise(key, token, *, store=None):
                 if digest(current_adapter) != request["adapterDigest"]:
                     raise ValueError("worker adapter changed before rate-limit rerouting") from error
                 failure = {**error.evidence, "beforeWork": True}
-                store.note_rate_limit(runtime, failure, profile=record["route"].get("profile"))
+                if not isinstance(error, backends.AccountUnavailable):
+                    store.note_rate_limit(runtime, failure, profile=record["route"].get("accountKey") or record["route"].get("profile"))
                 candidates = available_candidates(adapter, request, owner)
+                if request.get("previous") and not request.get("independent") and record["route"].get("profile"):
+                    candidates = [item for item in candidates if candidate_key(item) == candidate_key(record["route"])]
                 try:
                     record = store.reroute(key, token, candidates, failure, exclude=tried)
                 except ValueError as unavailable:
-                    return store.finish(key, token, {"ok": False, "errorCode": "rate_limited",
+                    return store.finish(key, token, {"ok": False, "errorCode": error.evidence.get("errorCode", "rate_limited"),
                                                     "error": str(unavailable), "lastFailure": error.evidence})
                 owner.pop("resumeSession", None)
-                if not request.get("managedExecution") and record["route"]["runtime"] == owner["runtime"]:
+                if profiles.is_native(record["route"], request, owner):
                     atomic_write_json(directory / "native.json", {"mode": "native", "owner": owner,
                                                                   "handoff": "rate-limit fallback"})
                     return {**record, "native": True, "actualRole": request["actualRole"], "brief": request["prompt"]}
@@ -666,6 +689,14 @@ def native_result(key, token, result, *, store=None):
     atomic_write_json(directory / "native-collected.json", {"evidence": pointers, "files": output["files"],
                                                             "after": output["after"]})
     reason = ""
+    if record["route"].get("binding"):
+        binding = record["route"]["binding"]
+        try:
+            if not profiles.accounts.native(binding):
+                raise ValueError("native host account profile changed before result acceptance")
+            backends.auth(record["route"]["runtime"], request["project"], {"activeProfile": dict(binding)})
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            reason = str(error)
     if record["route"].get("policy"):
         config = backends.role_config(record["route"]["runtime"], request["role"],
                                       {**adapter.get("workers", {}), "projectRoles": effective_roles(adapter, request)})

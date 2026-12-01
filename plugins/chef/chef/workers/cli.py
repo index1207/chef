@@ -23,6 +23,8 @@ def summary(value, store):
     if value["request"].get("managedExecution"):
         output["execution"] = "supervised"
     output["allowedRuntimes"] = value["request"].get("allowedRuntimes", list(controller.RUNTIMES))
+    if "allowedProfiles" in value["request"]:
+        output["allowedProfiles"] = value["request"]["allowedProfiles"]
     directory = controller.attempt_directory(store, value)
     output["details"] = str(directory)
     if value.get("native") and value.get("status") in ("reserved", "running"):
@@ -67,6 +69,8 @@ def unit_options(parser):
     parser.add_argument("--review-kind", choices=("poc", "unit", "integration"))
     parser.add_argument("--receipt", help="review receipt, defaults to the latest successful verification")
     parser.add_argument("--mode", choices=controller.MODES, help="choose the eligible worker service")
+    parser.add_argument("--profile", help="pin a registered account profile, or auto")
+    parser.add_argument("--allowed-profile", action="append", help="restrict eligible registered accounts")
 
 
 def main(argv=None):
@@ -119,6 +123,10 @@ def main(argv=None):
                 request["closeLow"] = True
             if args.mode is not None:
                 request["mode"] = args.mode
+            if args.profile is not None:
+                request["profile"] = args.profile
+            if args.allowed_profile is not None:
+                request["allowedProfiles"] = args.allowed_profile
             value = controller.dispatch(request, store=store)
             value = (controller.wait(value["key"], seconds=args.wait_seconds, store=store)
                      if args.wait_seconds else controller.status(value["key"], store=store))
@@ -146,6 +154,10 @@ def main(argv=None):
                     request["useStoredBrief"] = True
             if args.mode is not None:
                 request["mode"] = args.mode
+            if args.profile is not None:
+                request["profile"] = args.profile
+            if args.allowed_profile is not None:
+                request["allowedProfiles"] = args.allowed_profile
             value = controller.dispatch(request, store=store)
         elif args.command == "status":
             value = controller.status(args.key, store=store)

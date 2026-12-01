@@ -63,6 +63,143 @@ def choose(monkeypatch, target):
     return calls
 
 
+def account_candidates(project, monkeypatch, runtime="claude"):
+    definitions = {name: {"runtime": runtime, "priority": priority,
+                          "profileDir": str(project.root.parent / name)}
+                   for name, priority in (("primary", 10), ("secondary", 100))}
+    project.global_config.parent.mkdir(parents=True, exist_ok=True)
+    project.global_config.write_text(json.dumps({"workers": {"profiles": definitions, "runtimes": [runtime]}}))
+
+    def candidates(adapter, cwd, role, **options):
+        return [{"runtime": row["runtime"], "profile": name, "priority": row["priority"],
+                 "accountKey": name, "binding": {**row, "accountKey": name}, "native": False,
+                 "available": True, "roles": [role], "tools": ["Read", "Write"]}
+                for name, row in adapter["workers"]["resolvedProfiles"].items()]
+
+    monkeypatch.setattr(controller.backends, "candidates", candidates)
+    return definitions
+
+
+@pytest.mark.parametrize("runtime", controller.RUNTIMES)
+@pytest.mark.parametrize("error_type", [controller.backends.RateLimited, controller.backends.AccountUnavailable])
+def test_same_runtime_profile_fallback_preserves_account_health_and_saved_policy(project, monkeypatch, runtime, error_type):
+    account_candidates(project, monkeypatch, runtime)
+    job = controller.dispatch({**project.request(owner=runtime), "managedExecution": True},
+                              store=project.store, launch=lambda *args: None)
+    assert job["route"]["profile"] == "primary" and not job["native"]
+    # Global policy changes apply only to future dispatches.
+    project.global_config.write_text('{"workers":{"runtimes":["grok"]}}')
+    seen = []
+
+    def run(name, *args, **kwargs):
+        row = kwargs["settings"]["activeProfile"]
+        seen.append(row["accountKey"])
+        if row["accountKey"] == "primary":
+            raise error_type(name, {"errorCode": "rate_limited" if error_type is controller.backends.RateLimited
+                                   else "account_unavailable", "error": "synthetic pre-work failure"})
+        return {"ok": True}
+
+    monkeypatch.setattr(controller.backends, "run", run)
+    finished = controller.supervise(job["key"], job["token"], store=project.store)
+    assert finished["status"] == "completed" and seen == ["primary", "secondary"]
+    assert finished["route"]["profile"] == "secondary"
+    assert len(finished["attemptHistory"]) == 1
+    assert bool(project.store.health()) is (error_type is controller.backends.RateLimited)
+
+
+def test_profile_pin_cannot_fallback_to_another_account(project, monkeypatch):
+    account_candidates(project, monkeypatch)
+    job = controller.dispatch({**project.request(), "profile": "primary", "managedExecution": True},
+                              store=project.store, launch=lambda *args: None)
+    def run(runtime, *args, **kwargs):
+        raise controller.backends.RateLimited(runtime, {"errorCode": "rate_limited"})
+    monkeypatch.setattr(controller.backends, "run", run)
+    finished = controller.supervise(job["key"], job["token"], store=project.store)
+    assert finished["status"] == "failed" and finished["route"]["profile"] == "primary"
+
+
+def test_account_continuation_stays_on_original_profile_and_does_not_fallback(project, monkeypatch):
+    account_candidates(project, monkeypatch)
+    request = {**project.request(), "managedExecution": True}
+    original = controller.dispatch({**request, "profile": "secondary"}, store=project.store, launch=lambda *args: None)
+    project.store.finish(original["key"], original["token"], {"ok": True, "session_id": "original-session"})
+    followup = controller.dispatch({**request, "requestId": "followup", "previous": original["key"]},
+                                   store=project.store, launch=lambda *args: None)
+    assert followup["route"]["profile"] == "secondary"
+    def run(runtime, *args, **kwargs):
+        assert kwargs["owner"]["resumeSession"] == "original-session"
+        raise controller.backends.RateLimited(runtime, {"errorCode": "rate_limited"})
+    monkeypatch.setattr(controller.backends, "run", run)
+    finished = controller.supervise(followup["key"], followup["token"], store=project.store)
+    assert finished["status"] == "failed" and finished["route"]["profile"] == "secondary"
+
+
+def test_same_runtime_different_account_never_uses_native_host(project, monkeypatch):
+    account_candidates(project, monkeypatch)
+    launched = []
+    job = controller.dispatch(project.request(owner="claude"), store=project.store,
+                              launch=lambda *args: launched.append(args))
+    assert not job["native"] and len(launched) == 1
+
+
+def test_profile_continuation_accepts_priority_change_but_rejects_login_directory_change(project, monkeypatch):
+    definitions = account_candidates(project, monkeypatch)
+    request = {**project.request(), "managedExecution": True}
+    original = controller.dispatch({**request, "profile": "secondary"}, store=project.store, launch=lambda *args: None)
+    project.store.finish(original["key"], original["token"], {"ok": True, "session_id": "original-session"})
+    definitions["secondary"]["priority"] = 500
+    project.global_config.write_text(json.dumps({"workers": {"profiles": definitions}}))
+    followup = controller.dispatch({**request, "requestId": "followup", "previous": original["key"]},
+                                   store=project.store, launch=lambda *args: None)
+    assert followup["route"]["profile"] == "secondary" and followup["request"]["resumeSession"] == "original-session"
+    project.store.finish(followup["key"], followup["token"], {"ok": True})
+    definitions["secondary"]["profileDir"] = str(project.root.parent / "changed-home")
+    project.global_config.write_text(json.dumps({"workers": {"profiles": definitions}}))
+    with pytest.raises(ValueError, match="original worker profile"):
+        controller.dispatch({**request, "requestId": "changed", "previous": original["key"]},
+                            store=project.store, launch=lambda *args: None)
+
+
+def test_cli_profile_flags_restrict_and_report_account(project, monkeypatch, capsys):
+    account_candidates(project, monkeypatch)
+    monkeypatch.setattr(controller, "launch_supervisor", lambda *args: None)
+    request = {**project.request(), "managedExecution": True}
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(json.dumps(request).encode())))
+    assert cli.main(["--home", str(project.store.root), "dispatch", "--request", "-",
+                     "--profile", "secondary", "--allowed-profile", "secondary"]) == 0
+    response = json.loads(capsys.readouterr().out)
+    assert response["route"]["profile"] == "secondary"
+    assert response["allowedProfiles"] == ["secondary"]
+
+
+@pytest.mark.parametrize("runtime", controller.RUNTIMES)
+@pytest.mark.parametrize("changed", [False, True])
+def test_native_account_result_checks_saved_login_identity(project, monkeypatch, runtime, changed):
+    from chef.runtimes import accounts
+    for key in accounts.AUTH_OVERRIDES:
+        monkeypatch.delenv(key, raising=False)
+    project.global_config.parent.mkdir(parents=True)
+    project.global_config.write_text(json.dumps({"workers": {"profiles": {"primary": {"runtime": runtime}}}}))
+    binding = {**accounts.binding(runtime), "priority": 100, "accountKey": "synthetic-identity"}
+    monkeypatch.setattr(controller.backends, "candidates", lambda *a, **k: [{
+        "runtime": runtime, "profile": "primary", "priority": 100, "accountKey": "synthetic-identity",
+        "binding": binding, "native": True, "available": True, "roles": ["dev-medium"], "tools": ["Read", "Write"]}])
+    def auth(*args):
+        if changed:
+            raise controller.backends.AccountChanged("native login changed")
+        return "/synthetic/cli"
+    monkeypatch.setattr(controller.backends, "auth", auth)
+    job = controller.dispatch(project.request(owner=runtime), store=project.store)
+    assert job["native"]
+    if changed:
+        with pytest.raises(ValueError, match="native login changed"):
+            controller.native_result(job["key"], job["token"], {"ok": True, "evidence": ["source.txt"]}, store=project.store)
+        assert project.store.get(job["key"])["status"] == "needs-inspection"
+    else:
+        result = controller.native_result(job["key"], job["token"], {"ok": True, "evidence": ["source.txt"]}, store=project.store)
+        assert result["status"] == "completed"
+
+
 @pytest.mark.parametrize("owner,target", list(itertools.product(controller.RUNTIMES, repeat=2)))
 def test_all_nine_owner_target_routes_are_idempotent(project, monkeypatch, owner, target):
     calls = choose(monkeypatch, target)
