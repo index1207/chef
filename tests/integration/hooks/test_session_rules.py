@@ -20,6 +20,20 @@ CLEARED_ENV = (
 SUBAGENT_START = {"hook_event_name": "SubagentStart", "agent_id": "a1"}
 
 
+@pytest.mark.parametrize("runtime", ["claude", "codex", "grok"])
+def test_first_session_load_initializes_the_shared_global_file(tmp_path, monkeypatch, runtime):
+    from chef.infrastructure import user_config
+
+    path = tmp_path / "shared/config.json"
+    monkeypatch.setattr(user_config, "path", lambda: path)
+    monkeypatch.delenv("CLAUDE_ENV_FILE", raising=False)
+    assert session_rules.decide(SUBAGENT_START, runtime) == {}
+    assert not path.exists()
+    assert session_rules.decide({"hook_event_name": "SessionStart"}, runtime) == {}
+    assert user_config.read()["configVersion"] == 1
+    assert all(len(user_config.read()["workers"][name + "Roles"]) == 6 for name in ("claude", "codex", "grok"))
+
+
 def run_hook(env=None, payload=None, raw=None):
     base = {k: v for k, v in os.environ.items() if k not in CLEARED_ENV}
     base.update(env or {})

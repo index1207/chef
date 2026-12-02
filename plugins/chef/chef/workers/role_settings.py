@@ -1,5 +1,6 @@
-"""Resolve model preferences once, with field provenance and explicit inheritance."""
+"""The global file is the sole model authority; templates only initialize it."""
 
+import copy
 import json
 
 from chef.infrastructure import user_config
@@ -15,8 +16,8 @@ EFFORTS = {
 }
 
 
-def defaults_path():
-    return PLUGIN_ROOT / "config/defaults.json"
+def template_path():
+    return PLUGIN_ROOT / "templates/user-config.json"
 
 
 def validate(workers):
@@ -53,44 +54,67 @@ def validate_role(runtime, config, label, *, stage=False):
             validate_role(runtime, value, f"{label}.stages.{name}", stage=True)
 
 
-def layers(project=None, request=None, *, global_workers=None):
-    source = defaults_path()
-    defaults = json.loads(source.read_text(encoding="utf-8"))
-    if set(defaults) != {"workers"}:
-        raise ValueError("Chef default configuration requires workers")
-    validate(defaults["workers"])
+def validate_config(value, *, complete=True):
+    workers = validate(value.get("workers", {}))
+    if complete:
+        for runtime in RUNTIMES:
+            roles = workers.get(runtime + "Roles", {})
+            if set(roles) != set(ROLES) or any(not {"model", "effort"} <= set(config) for config in roles.values()):
+                raise ValueError(f"Global {runtime} model settings are incomplete; run chef doctor")
+
+
+def initial_config():
+    value = json.loads(template_path().read_text(encoding="utf-8"))
+    validate_config(value)
+    return value
+
+
+def initialize(current):
+    def fill(existing, defaults):
+        result = copy.deepcopy(existing)
+        for key, value in defaults.items():
+            if key not in result:
+                result[key] = copy.deepcopy(value)
+            elif isinstance(value, dict) and isinstance(result[key], dict):
+                result[key] = fill(result[key], value)
+        return result
+
+    result = fill(current, initial_config())
+    # A legacy base override masked lower-layer stage defaults. Preserve that
+    # choice when making those formerly implicit values explicit in one file.
     for runtime in RUNTIMES:
-        roles = defaults["workers"].get(runtime + "Roles", {})
-        if set(roles) != set(ROLES) or any(not {"model", "effort"} <= set(value) for value in roles.values()):
-            raise ValueError("Chef defaults must specify model and effort for every runtime role")
-    if global_workers is None:
-        global_workers = user_config.read().get("workers", {})
-    result = [(str(source), validate(defaults["workers"])),
-              (str(user_config.path()), validate(global_workers)),
-              ("project", validate({} if project is None else project)),
-              ("request", validate({} if request is None else request))]
+        for role, previous in current.get("workers", {}).get(runtime + "Roles", {}).items():
+            selected = result["workers"][runtime + "Roles"][role]
+            for stage, config in selected.get("stages", {}).items():
+                for key in ("model", "effort"):
+                    if key in previous and key in config and key not in previous.get("stages", {}).get(stage, {}):
+                        config[key] = previous[key]
     return result
+
+
+def ensure_global(*, repair=False):
+    return user_config.ensure(initialize, validate_config, repair=repair)
+
+
+def layers(project=None, request=None):
+    if request and any(runtime + "Roles" in request for runtime in RUNTIMES):
+        raise ValueError(f"Set model and effort only in {user_config.path()}, not worker requests")
+    value = ensure_global()["config"]
+    return [(str(user_config.path()), value["workers"])]
 
 
 def resolve(runtime, role, *, project=None, request=None, definition=None, stage="initial", prepared=None):
     if runtime not in RUNTIMES or role not in ROLES or stage not in STAGES:
         raise ValueError("invalid runtime, role or model-selection stage")
     selected = layers(project, request) if prepared is None else prepared
-    result = {"model": "inherit", "effort": "inherit", "sources": {}}
-
-    def apply(config, source):
-        for name in ("model", "effort"):
-            if name in config:
-                result[name] = config[name]
-                result["sources"][name] = source
-
-    for index, (source, workers) in enumerate(selected):
-        # A project's own role definition remains stronger than personal preferences.
-        if index == 2 and definition is not None:
-            values = {name: definition[name] or "inherit" for name in ("model", "effort")}
-            validate_role(runtime, values, definition["path"])
-            apply(values, definition["path"])
-        config = workers.get(runtime + "Roles", {}).get(role, {})
-        apply(config, source)
-        apply(config.get("stages", {}).get(stage, {}), source + ":stages." + stage)
+    result = {"sources": {}}
+    for source, workers in selected:
+        config = workers[runtime + "Roles"][role]
+        for values, origin in ((config, source), (config.get("stages", {}).get(stage, {}), source + ":stages." + stage)):
+            for key in ("model", "effort"):
+                if key in values:
+                    result[key] = values[key]
+                    result["sources"][key] = origin
+    if not {"model", "effort"} <= set(result):
+        raise ValueError("Global role settings are incomplete; run chef doctor")
     return result

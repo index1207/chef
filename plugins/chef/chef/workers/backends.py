@@ -105,10 +105,9 @@ def role_config(runtime, role, settings=None):
     role = role_name(role)
     path, custom = definition_path(runtime, role, settings)
     config = read_definition(runtime, path)
-    definition = {**config, "path": str(path)} if custom else None
     frozen = settings.get("resolvedRoleSettings")
     resolved = (frozen[runtime] if frozen is not None else role_settings.resolve(
-        runtime, role, project=settings, definition=definition, stage=settings.get("stage", "initial")))
+        runtime, role, stage=settings.get("stage", "initial")))
     config.update(resolved)
     for key in ("model", "effort", "instructions"):
         if not isinstance(config[key], str) or "\x00" in config[key]:

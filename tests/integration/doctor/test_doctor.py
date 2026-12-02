@@ -36,6 +36,37 @@ def levels(report, area):
     return [row["level"] for row in report.rows if row["area"] == area]
 
 
+def test_doctor_creates_and_completes_only_the_shared_config(tmp_path, monkeypatch):
+    from chef.infrastructure import user_config
+
+    path = tmp_path / "preferences/config.json"
+    monkeypatch.setattr(user_config, "path", lambda: path)
+    report = doctor.Report()
+    doctor.check_global_config(report)
+    assert levels(report, "global-config") == ["OK"]
+    value = json.loads(path.read_text(encoding="utf-8"))
+    value["workers"]["codexRoles"]["dev-small"]["model"] = "chosen-model"
+    del value["workers"]["codexRoles"]["dev-small"]["effort"]
+    path.write_text(json.dumps(value), encoding="utf-8")
+    report = doctor.Report()
+    doctor.check_global_config(report)
+    assert levels(report, "global-config") == ["OK"]
+    assert "completed" in next(row["text"] for row in report.rows if row["area"] == "global-config")
+    assert user_config.read()["workers"]["codexRoles"]["dev-small"] == {"model": "chosen-model", "effort": "high"}
+
+
+def test_doctor_reports_invalid_config_without_resetting_it(tmp_path, monkeypatch):
+    from chef.infrastructure import user_config
+
+    path = tmp_path / "config.json"
+    path.write_text("broken JSON", encoding="utf-8")
+    monkeypatch.setattr(user_config, "path", lambda: path)
+    report = doctor.Report()
+    doctor.check_global_config(report)
+    assert levels(report, "global-config") == ["FAIL"]
+    assert path.read_text(encoding="utf-8") == "broken JSON"
+
+
 def test_doctor_reports_registry_adapter_cases_and_stale_active(tmp_path, monkeypatch):
     adapters, main = make_registry(tmp_path, unity=str(tmp_path / "missing.exe"))
     active = main / "state" / "ACTIVE"

@@ -89,6 +89,12 @@ def decide(payload, runtime=""):
     if event == SESSION_START:
         warnings = []
         contexts = []
+        from chef.workers.role_settings import ensure_global
+
+        try:
+            ensure_global()
+        except (OSError, ValueError, RuntimeError) as error:
+            warnings.append(f"Chef global config: {error}; run chef doctor")
     else:
         return {}
     if runtime == "claude":

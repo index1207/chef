@@ -227,12 +227,17 @@ chef worker reconcile --key "<key>" --token "<token>" --evidence "reports/inspec
 
 ## 역할별 모델과 effort
 
-기본값은 배포본 `config/defaults.json` 한곳에서 관리한다. native 역할 TOML·MD의 모델 헤더는 이 파일에서 생성하며 역할 본문은 책임·도구·규칙을 유지한다. 전역 `~/.chef/config.json`이 없으면 기본값을 사용하고 파일을 만들지 않는다. 전역 파일은 바꿀 필드만 적는다. 기존 서비스 선택·계정 설정과 같은 `workers` 객체를 사용한다.
+Claude·Codex·Grok의 모델·effort 실행 기준은 **`~/.chef/config.json` 한 파일**이다. 각 설치본의 설정이나 역할 헤더를 기본값으로 겹쳐 읽지 않는다. `templates/user-config.json`은 최초 생성·구형 파일의 일회 보완·doctor의 누락 복구용 템플릿이며, 이미 완성된 전역 파일을 읽을 때는 열지 않는다. native 헤더도 이 템플릿에서 생성한 등록 기준일 뿐 최종 모델을 정하지 않는다.
+
+첫 세션 로드, Chef CLI의 실제 명령 실행 또는 doctor 점검에서 파일이 없으면 생성한다. 기존 구형 파일은 계정·서비스 선택과 사용자 모델·effort를 보존하면서 누락된 값만 채우고 `configVersion: 1`을 기록한다. 세 런타임의 동시 초기화는 같은 잠금과 원자적 저장을 사용해 완성된 파일 하나만 발행한다. 플러그인 업데이트는 이미 저장한 모델·effort를 덮어쓰지 않는다.
+
+전역 파일에는 다음 구조로 여섯 역할의 모델·effort를 세 런타임 모두 명시한다. 아래는 일부 필드 예시이며 실제 파일은 초기화기가 완성한다.
 
 ```json
 {
+  "configVersion": 1,
   "workers": {
-    "codexRoles": {"dev-small": {"effort": "medium"}},
+    "codexRoles": {"dev-small": {"model": "gpt-6-luna", "effort": "high"}},
     "claudeRoles": {
       "code-reviewer": {
         "model": "claude-opus-5-5",
@@ -245,28 +250,31 @@ chef worker reconcile --key "<key>" --token "<token>" --evidence "reports/inspec
 }
 ```
 
-역할 키는 `researcher`, `dev-small`, `dev-medium`, `verifier`, `code-reviewer`, `reviewer-small`이다. 세 런타임 모두 `model`, `effort`, 선택 `stages`를 받는다. `stages`는 `initial`, `followup`, `escalated`의 필드 override다. 기본 config는 Claude 심층 리뷰의 followup 모델만 Sonnet으로 지정한다. 사용자가 상위 계층에서 역할 기본 모델을 바꾸면 하위 계층의 stage 모델보다 우선한다.
+역할 키는 `researcher`, `dev-small`, `dev-medium`, `verifier`, `code-reviewer`, `reviewer-small`이다. `stages`는 `initial`, `followup`, `escalated`의 선택 override이며 해당 단계의 필드가 없으면 같은 파일의 역할 기본값을 사용한다. 예를 들어 Claude 심층 리뷰의 followup 모델은 전역 파일에 Sonnet으로 명시한다. 모델을 모든 단계에서 바꾸려면 해당 stage도 함께 수정하거나 삭제한다.
 
-낮은 순서부터 **Chef 기본값 → 개인 전역 설정 → 프로젝트 역할 정의 → 프로젝트 workers 설정 → 명시적 요청 설정**을 필드별로 합친다. 프로젝트 역할 정의는 `roleDefinitions`로 선택한 사용자 정의 파일의 모델·effort만 해당한다. 기본 Chef 역할의 헤더는 기본 config의 생성물이므로 별도 override가 아니다. JSON 요청은 `codexRoles`·`claudeRoles`·`grokRoles`를 요청 최상위에 둔다. 역할 지침·도구·승인 범위는 이 설정으로 변경할 수 없다.
+프로젝트 `workers.codexRoles`·`claudeRoles`·`grokRoles`, 역할 정의 헤더의 모델·effort와 기존 `rolePolicy.model`은 공통 라우터의 모델 선택에 사용하지 않는다. 요청에 런타임별 모델 설정을 넘기면 전역 파일에서 수정하라는 오류를 반환한다. 프로젝트 어댑터는 역할 이름·지침·도구·가드·서비스 라우팅을 계속 정하며 `rolePolicy.subagents`도 유지한다. 역할별 모델을 찾을 때는 전역 파일만 읽는다.
 
-생략한 필드는 하위 설정을 유지하며 `"inherit"`는 모델 또는 effort를 명시적으로 상속하도록 한다. native는 해당 런타임의 역할 상속을 사용하고 외부 CLI는 model·effort 옵션을 생략해 그 CLI의 기본 설정을 사용한다. 다른 서비스 코디네이터의 모델을 상속한다는 뜻이 아니다. 빈 문자열·null·오타·지원하지 않는 effort는 오류이며 잘못된 전역 파일을 기본값으로 숨기지 않는다.
+`"inherit"`는 native 역할 또는 외부 CLI의 상속 동작을 선택한다. 외부 CLI에서는 model·effort 옵션을 생략해 해당 CLI 설정을 사용하며 다른 서비스 코디네이터의 모델을 상속하지 않는다. 빈 문자열·null·잘못된 effort·손상된 JSON·지원하지 않는 configVersion은 오류다. 이를 설치본 기본값이나 다른 모델로 숨기지 않는다.
 
-`worker dispatch`·`worker run`은 `--stage initial|followup|escalated`를 받는다. JSON 요청은 `stage`를 쓴다. 생략하면 첫 실행은 initial, bound review에 이전 리뷰가 있으면 followup이다. 독립 리뷰는 stage와 무관하게 새 맥락을 사용한다. 모델 선택을 위해 구현 세션을 재사용하지 않는다.
+`worker dispatch`·`worker run`은 `--stage initial|followup|escalated`, JSON 요청은 `stage`를 받는다. 생략하면 첫 실행은 initial, bound review에 이전 리뷰가 있으면 followup이다. 독립 리뷰는 stage와 무관하게 새 맥락을 사용한다.
 
 ```text
 python <plugin-root>/chef_cli.py config show
 python <plugin-root>/chef_cli.py config show --runtime codex --role dev-small
 python <plugin-root>/chef_cli.py config show --runtime claude --role code-reviewer --stage followup
 python <plugin-root>/chef_cli.py config show --runtime codex --project <project-root>
+python <plugin-root>/chef_cli.py doctor --runtime codex
 python <plugin-root>/chef_cli.py config sync-native --runtime codex
 ```
 
-show는 최종 model·effort, 필드별 출처, native 정의 값과 `nativeSyncRequired`를 JSON으로 반환한다. runtime을 생략하면 세 런타임을 보여 준다. 프로젝트 옵션을 생략하면 개인 설정까지만 조회한다. 파견 결과의 `route`에도 최종값·출처·실행 이유를 보관한다.
+show는 전역 파일 경로·생성/보완 여부, model·effort·필드 출처, native 등록 차이를 반환한다. 프로젝트 역할 정의가 특정 서비스에 없으면 전역 모델은 보여 주고 해당 역할의 nativeError만 표시한다. 파견 결과의 route도 선택값과 출처를 보관한다.
 
-고정 native 역할 헤더와 최종 설정이 다르면 같은 서비스·같은 계정의 가드된 외부 CLI로 실행한다. 현재 세션 도구에서 모델·effort를 직접 관찰한 경우에만 JSON 요청의 `hostRoleSettings: {"chef:dev-small": {"model": "...", "effort": "..."}}`로 전달할 수 있다. 키는 실제 `hostRoles`에 있어야 한다. 디스크 역할 파일을 고쳤다는 사실만으로 현재 세션에 적용됐다고 간주하지 않는다. 관찰값이 없으면 배포 기본 역할을 기준으로 비교하여 개인 override는 외부 CLI로 실행한다. 외부 CLI에 없는 호스트 전용 도구를 요구하면 후보를 사용할 수 없으므로 다른 모델로 조용히 실행하지 않는다. native 등록이 맞는 경우 기존 native 도구를 사용한다. Codex sync-native는 이미 등록된 기본 Chef TOML의 모델·effort만 갱신한다. 지침이 다른 사용자 정의 파일은 거부하고 누락 역할·다른 사용자 파일·플러그인 캐시는 쓰지 않는다. 바꾼 역할은 세션을 재시작한 뒤 실제 도구 정의의 설정을 확인해 `hostRoleSettings`에 전달할 때 native로 사용할 수 있다. `nativeObservationRequired`는 기본 배포 정의와 달라 현재 세션의 관찰이 필요한 설정을 표시한다. Claude·Grok의 고정 native 역할은 기본 config로 배포하며 개인 override는 외부 CLI로 적용한다.
+doctor는 전역 파일의 생성·누락 항목 보완과 형식·모델·effort·native 등록 차이를 점검한다. 이미 선택한 값을 바꾸거나 손상된 파일을 초기값으로 덮어쓰지 않는다. 완성된 파일에서 필수 항목을 지웠으면 실제 파견은 중단하고 doctor로 복구한다. 전역 config 외의 ACTIVE·어댑터·다른 사용자 파일은 자동 수정하지 않는다.
 
-기존 `rolePolicy.model`은 명시적 개인·프로젝트·요청 역할 설정이 없는 native 파견에서 이전 런타임별 동작을 유지한다. Claude inherit는 코디네이터 모델 별칭을 사용하고 Codex 고정 TOML의 상속 제약은 그대로 보고한다. `config show --project`는 이 legacy native 정책도 별도로 표시한다. 명시적 역할 설정이 있으면 새 config가 우선한다. 외부 CLI는 이 native 전용 정책을 상속하지 않는다.
+고정 native 역할이 전역 설정과 다르면 같은 서비스·같은 계정의 가드된 외부 CLI로 실행한다. 호스트 전용 도구가 필수여서 외부 실행이 불가능하면 후보를 사용할 수 없으며 다른 모델로 우회하지 않는다. 현재 도구에서 모델·effort를 관찰한 경우에만 JSON 요청의 `hostRoleSettings`로 실제 hostRoles의 설정을 전달할 수 있다. 디스크 파일을 고친 사실만으로 열린 세션에 반영됐다고 간주하지 않는다.
 
-파견 때 해석한 설정은 요청 기록에 저장한다. 이후 전역 config 변경은 새 파견에만 적용하고 이미 실행 중인 작업이나 rate-limit 대체 후보의 모델·effort는 바꾸지 않는다. 프로젝트 어댑터·역할 본문 변경은 기존 policy fingerprint 검사를 유지한다. 실제 실행 모델을 확인하지 못한 경우 설정값을 관찰된 실행값으로 보고하지 않는다.
+Codex sync-native는 기존 기본 Chef 등록의 모델·effort만 전역 파일에 맞춘다. 사용자 지침이 다르면 거부하고 누락 역할·다른 파일·플러그인 캐시는 쓰지 않는다. 등록을 바꿨으면 세션을 다시 시작하고 실제 native 설정을 관찰해야 한다. `nativeObservationRequired`는 그 확인이 필요한 설정을 표시한다.
 
-이 공통 설정은 Claude·Codex·Grok 라우터의 계약이다. Hermes native 워커의 `workers.hermesRoles`와 Hermes 전용 Claude backend는 기존 별도 설정을 유지한다.
+파견 시 전역 설정을 요청에 저장한다. 이후 파일 변경은 새 파견부터 적용하며 실행 중 작업·rate-limit 대체의 모델·effort는 바꾸지 않는다. 실제 실행 정보를 확인하지 못하면 설정값을 관찰된 실행값으로 보고하지 않는다.
+
+이 계약은 Claude·Codex·Grok 공통 라우터에 적용한다. Hermes native 워커와 Hermes 전용 backend의 기존 설정 계약은 별도다.

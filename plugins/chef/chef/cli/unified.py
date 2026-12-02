@@ -95,6 +95,15 @@ def main(argv=None):
         return 0
     parsed = parser.parse_args(argv)
     command, args = parsed.command, parsed.args
+    if command != "doctor" and not any(value in ("--help", "-h") for value in args):
+        from chef.workers.role_settings import ensure_global
+
+        try:
+            ensure_global()
+        except (OSError, ValueError, RuntimeError) as error:
+            # Existing-job collection and mission inspection must remain usable.
+            # Model dispatch itself validates the global file in role_settings.
+            print(f"Chef global config: {error}; run chef doctor", file=sys.stderr)
     if command == "context":
         return context(args)
     if command in GROUPS:

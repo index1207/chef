@@ -69,7 +69,7 @@ def test_private_custom_role_definition_and_model_policy(tmp_path):
     source.write_text('model = "sample-model"\nmodel_reasoning_effort = "high"\ndeveloper_instructions = "Read policy.txt"')
     config = backends.role_config("codex", "review", {"projectRoles": {"review": "custom-review"},
         "roleDefinitions": {"codex": {"custom-review": str(source)}}})
-    assert config["model"] == "sample-model"
+    assert config["model"] == "inherit"
     assert "Read policy.txt" in config["instructions"]
 
 

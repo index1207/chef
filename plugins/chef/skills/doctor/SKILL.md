@@ -1,6 +1,6 @@
 ---
 name: doctor
-description: chef 설치와 어댑터 상태를 읽기 전용으로 점검한다(python 스텁, HAN_ADAPTERS_DIR·레지스트리, 어댑터·local.json 문제, guard-cases, ACTIVE 끊김 의심, Unity 경로, 저장소와 설치본 버전). "chef doctor", "chef 점검", "가드 안 도는 것 같아", "플러그인 버전 맞는지 봐줘", "/chef:doctor" 요청에 사용한다. 아무것도 고치거나 닫지 않는다.
+description: chef 설치와 어댑터 상태를 점검하고 전역 config가 없으면 생성·누락 보완한다(python 스텁, HAN_ADAPTERS_DIR·레지스트리, 어댑터·local.json 문제, guard-cases, ACTIVE 끊김 의심, Unity 경로, 저장소와 설치본 버전). "chef doctor", "chef 점검", "가드 안 도는 것 같아", "플러그인 버전 맞는지 봐줘", "/chef:doctor" 요청에 사용한다. 전역 config 초기화·누락 보완 외에는 고치거나 닫지 않는다.
 ---
 
 # Claude doctor

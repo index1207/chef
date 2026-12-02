@@ -1,4 +1,4 @@
-"""chef 설치·어댑터 상태 점검(읽기 전용). 아무것도 고치거나 닫지 않는다.
+"""chef 설치·어댑터 상태 점검. 전역 config 초기화·누락 보완 외에는 읽기 전용이다.
 
 사용: python doctor.py [--runtime claude|codex|grok|hermes] [--json]
   점검: python 스텁, 레지스트리(HAN_ADAPTERS_DIR), 어댑터+local.json 읽기 문제, guard-cases,
@@ -585,8 +585,25 @@ def check_grok(report):
     )
 
 
+def check_global_config(report):
+    from chef.workers import config_cli, role_settings
+
+    try:
+        result = role_settings.ensure_global(repair=True)
+        report.add("OK", "global-config", f"{result['path']} ({result['status']}); shared by Claude, Codex and Grok")
+        rows = config_cli.inspect()["roles"]
+        changed = [runtime + ":" + role for runtime, roles in rows.items() for role, value in roles.items()
+                   if value.get("nativeSyncRequired") or value.get("nativeObservationRequired")]
+        if changed:
+            report.add("WARN", "model-settings", "Native settings differ from the global file: " + ", ".join(changed)
+                       + "; use the same-service CLI, or sync Codex roles and reload the session")
+    except (OSError, ValueError, RuntimeError, KeyError) as error:
+        report.add("FAIL", "global-config", str(error))
+
+
 def run(runtime):
     report = Report()
+    check_global_config(report)
     check_python(report)
     try:
         check_registry(report, runtime)
@@ -605,7 +622,7 @@ def run(runtime):
 def main(argv=None, runtime="claude"):
     with contextlib.suppress(AttributeError):
         sys.stdout.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(description="chef doctor (읽기 전용)")
+    parser = argparse.ArgumentParser(description="chef doctor (전역 config 초기화 외에는 읽기 전용)")
     parser.add_argument("--runtime", choices=("claude", "codex", "grok", "hermes"), default=runtime)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)

@@ -64,7 +64,7 @@ def choose(monkeypatch, target):
 
 
 def test_model_preferences_are_frozen_for_supervised_work(project, monkeypatch):
-    project.global_config.parent.mkdir(parents=True)
+    project.global_config.parent.mkdir(parents=True, exist_ok=True)
     project.global_config.write_text(json.dumps({"workers": {"mode": "codex",
         "codexRoles": {"dev-medium": {"model": "fictional-model", "effort": "medium"}}}}))
     monkeypatch.setattr(controller.backends, "auth", lambda *args: "fictional-cli")
@@ -86,7 +86,7 @@ def test_model_preferences_are_frozen_for_supervised_work(project, monkeypatch):
 
 
 def test_invalid_model_settings_fail_before_service_probes(project, monkeypatch):
-    project.global_config.parent.mkdir(parents=True)
+    project.global_config.parent.mkdir(parents=True, exist_ok=True)
     project.global_config.write_text('{"workers":{"codexRoles":{"dev-small":{"effort":"typo"}}}}')
     monkeypatch.setattr(controller.backends, "auth", lambda *args: pytest.fail("authentication before validation"))
     with pytest.raises(ValueError, match="effort"):
@@ -97,7 +97,7 @@ def test_native_retry_preserves_the_original_model_snapshot(project, monkeypatch
     monkeypatch.setattr(controller.backends, "auth", lambda *args: "fictional-cli")
     request = {**project.request(owner="codex"), "mode": "codex"}
     first = controller.dispatch(request, store=project.store, launch=lambda *args: None)
-    project.global_config.parent.mkdir(parents=True)
+    project.global_config.parent.mkdir(parents=True, exist_ok=True)
     project.global_config.write_text('{"workers":{"codexRoles":{"dev-medium":{"effort":"medium"}}}}')
     retried = controller.dispatch(request, store=project.store, launch=lambda *args: None)
     assert retried["key"] == first["key"] and not retried["created"]
@@ -573,12 +573,19 @@ def test_project_audit_role_is_preserved_for_native_spawn(project, monkeypatch):
     assert observations[0]["review"] == "example-auditor"
 
 
-def test_observed_host_only_custom_role_needs_no_foreign_translation(project, monkeypatch):
+@pytest.mark.parametrize("observed", [None, {"model": "claude-sonnet-5-5[1m]", "effort": "high"}])
+def test_observed_host_only_custom_role_requires_the_global_model_settings(project, monkeypatch, observed):
     project.adapter["roles"] = {"implement": "example-native-builder"}
     monkeypatch.setattr(controller.backends, "candidates", lambda *a, **k: [
         {"runtime": runtime, "available": False, "roles": ["dev-medium"], "tools": [],
          "error": "custom role has no foreign definition"} for runtime in controller.RUNTIMES])
-    job = controller.dispatch({**project.request(), "hostRoles": ["example-native-builder"]}, store=project.store)
+    request = {**project.request(), "hostRoles": ["example-native-builder"]}
+    if observed is None:
+        with pytest.raises(ValueError, match="no available worker"):
+            controller.dispatch(request, store=project.store)
+        return
+    request["hostRoleSettings"] = {"example-native-builder": observed}
+    job = controller.dispatch(request, store=project.store)
     assert job["native"] is True
     assert job["actualRole"] == "example-native-builder"
     assert job["route"].get("policy") == ""

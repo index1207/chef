@@ -183,6 +183,25 @@ def dispatch(root, role, attempt, *options, session="fictional"):
                "--mode", "native", "--host-role", f"chef:{role}", *options)
 
 
+def test_existing_job_remains_inspectable_when_global_model_config_is_damaged(project, tmp_path, monkeypatch):
+    home = tmp_path / "isolated user"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    root, _ = project
+    init_unit(root)
+    created = dispatch(root, "dev-small", "inspect-after-config-error")
+    assert created.returncode == 0, created.stdout + created.stderr
+    job = json.loads(created.stdout)
+    config = home / ".chef/config.json"
+    config.write_text("damaged JSON", encoding="utf-8")
+    inspected = run(root, "worker", "status", "--key", job["key"], runtime=None)
+    assert inspected.returncode == 0, inspected.stdout + inspected.stderr
+    assert json.loads(inspected.stdout)["key"] == job["key"]
+    assert "global config" in inspected.stderr
+    assert config.read_text(encoding="utf-8") == "damaged JSON"
+
+
 def registered_plan(root):
     result = run(root, "plan", "template", "M1")
     assert result.returncode == 0 and "Inspect the garden" in result.stderr

@@ -608,7 +608,7 @@ def test_codex_reviewer_small_is_pinned_and_listed_with_routing():
     assert "변경 전 본과의 diff" in small["developer_instructions"]
     roles = (PLUGIN / "codex/skills/chef-mission/references/codex-roles.md").read_text(encoding="utf-8")
     assert "codex/agents/chef-reviewer-small.toml" in roles
-    assert "config/defaults.json" in roles and "chef config show --runtime codex" in roles
+    assert "~/.chef/config.json" in roles and "chef config show --runtime codex" in roles
     assert "변경 전 본 대비 diff" in roles
     mission = (PLUGIN / "codex/skills/chef-mission/SKILL.md").read_text(encoding="utf-8")
     assert "chef:reviewer-small" in mission and "roles.reviewSmall" in mission and "변경 전 본 대비 diff" in mission

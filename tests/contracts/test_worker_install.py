@@ -39,9 +39,18 @@ def test_worker_contract_is_available_in_copied_install(tmp_path):
                            cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert shown.returncode == 0, shown.stderr
     report = json.loads(shown.stdout)
-    assert Path(report["defaults"]).is_relative_to(installed)
+    assert "defaults" not in report
+    assert Path(report["global"]) == home / ".chef/config.json"
     assert report["roles"]["codex"]["dev-small"]["model"] == "gpt-6-luna"
     assert report["roles"]["codex"]["dev-small"]["effort"] == "medium"
+    before = (home / ".chef/config.json").read_bytes()
+    (installed / "templates/user-config.json").write_text("broken installation template", encoding="utf-8")
+    shown_again = subprocess.run([sys.executable, str(installed / "chef_cli.py"), "config", "show",
+                                  "--runtime", "codex", "--role", "dev-small"], env=env,
+                                 cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert shown_again.returncode == 0, shown_again.stderr
+    assert (home / ".chef/config.json").read_bytes() == before
+    assert json.loads(shown_again.stdout)["roles"]["codex"]["dev-small"]["effort"] == "medium"
     entries = ("shared/skills/mission.md", "skills/mission/SKILL.md",
                "codex/skills/chef-mission/SKILL.md", "grok/skills/chef-mission/SKILL.md")
     for entry in entries:
