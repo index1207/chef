@@ -1,0 +1,27 @@
+{
+  "guardGroups": [
+    "deny",
+    "allow",
+    "powershellDeny",
+    "powershellAllow"
+  ],
+  "verificationInvalidations": [
+    "input_change",
+    "command_change",
+    "environment_change",
+    "failed_not_cached",
+    "guard_blocked",
+    "nonreusable",
+    "force_rerun",
+    "missing_output"
+  ],
+  "slotRefusals": [
+    "malformed_name",
+    "outside_root",
+    "lock_held",
+    "prepare_failure",
+    "client_is_main",
+    "foreign_root",
+    "not_ready"
+  ]
+}

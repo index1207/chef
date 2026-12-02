@@ -173,6 +173,16 @@ def test_invalid_or_future_global_file_is_never_replaced(payload):
     assert user_config.path().read_text(encoding="utf-8") == payload
 
 
+def test_custom_role_definition_keeps_instructions_and_not_its_model(tmp_path):
+    source = tmp_path / "custom-review.toml"
+    source.write_text('model = "sample-model"\nmodel_reasoning_effort = "high"\n'
+                      'developer_instructions = "Read policy.txt"\n', encoding="utf-8")
+    config = backends.role_config("codex", "review", {"projectRoles": {"review": "custom-review"},
+        "roleDefinitions": {"codex": {"custom-review": str(source)}}})
+    assert config["model"] == "inherit"
+    assert "Read policy.txt" in config["instructions"]
+
+
 def test_worker_can_inspect_preferences_but_cannot_sync_native_registrations():
     from chef.workers.verification import UNIFIED, control_read
 

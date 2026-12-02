@@ -1,0 +1,19 @@
+[
+  "skills/mission/scripts/mission_state.py",
+  "codex/skills/chef-mission/scripts/mission_state.py",
+  "skills/slots/scripts/slots.py",
+  "codex/skills/chef-slots/scripts/slots.py",
+  "skills/slots/scripts/dashboard.py",
+  "codex/skills/chef-slots/scripts/dashboard.py",
+  "skills/doctor/scripts/doctor.py",
+  "codex/skills/chef-doctor/scripts/doctor.py",
+  "skills/distill/scripts/distill.py",
+  "codex/skills/chef-distill/scripts/distill.py",
+  "skills/mission/scripts/p4c.py",
+  "codex/skills/chef-mission/scripts/p4c.py",
+  "grok/skills/chef-mission/scripts/p4c.py",
+  "skills/mission/scripts/check_human_doc.py",
+  "skills/mission/scripts/run_metrics.py",
+  "skills/mission/scripts/task_queue.py",
+  "skills/mission/scripts/model_recommendations.py"
+]
