@@ -93,6 +93,11 @@ python plugins/chef/chef_cli.py guard-check --runtime codex <어댑터 이름>
 인자 없이 실행하면 생성 결과와 실제 파일의 일치를 검사합니다.
 CI는 Windows/macOS/Linux의 Python 3.11·3.13에서 전체 검사와 JUnit 결과 게시를 수행합니다.
 macOS/Linux의 별도 Hermes native job은 고정한 공개 Hermes 소스로 실제 플러그인 로더·도구 등록·훅·작업 경로 계약을 검사합니다. 모델·외부 메시징·인증정보를 사용하지 않습니다.
+테스트 파일과 테스트 데이터(`py`·`json`·`tsv`·`txt`)는 파일당 400줄을 넘기지 않습니다.
+수집 케이스는 300개를 넘기지 않으며, 999개는 절대 상한입니다. 줄 합은 약 3,400줄을 목표로 두되
+그 합을 CI에서 검사하지 않습니다. `python tools/check_test_budget.py`가 파일 길이와 수집 수,
+가드 목록·검증 무효·슬롯 거부 계약이 테스트에 연결됐는지를 확인합니다.
+
 저장소의 `pytest.ini`가 패키지 경로와 테스트 검색 범위를 정합니다.
 테스트 파일에서 스킬의 구현 디렉터리를 Python 검색 경로로 추가하지 않습니다.
 기존 `python plugins/chef/codex/sync_shared.py`는 체크아웃에서만 쓰는 개발 명령 별칭으로 유지합니다.

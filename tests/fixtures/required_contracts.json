@@ -1,0 +1,17 @@
+{
+  "guardGroups": [
+    "deny",
+    "allow",
+    "powershellDeny",
+    "powershellAllow"
+  ],
+  "verificationInvalidations": [
+    "input_change",
+    "command_change"
+  ],
+  "slotRefusals": [
+    "malformed_name",
+    "outside_root",
+    "lock_held"
+  ]
+}
