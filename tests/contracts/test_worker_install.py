@@ -32,6 +32,16 @@ def test_worker_contract_is_available_in_copied_install(tmp_path):
                               cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert selected.returncode == 0, selected.stderr
     assert json.loads(selected.stdout) == [["claude", "codex"], ["claude"], ["claude"]]
+    (home / ".chef/config.json").write_text(json.dumps({"workers": {
+        "codexRoles": {"dev-small": {"effort": "medium"}}}}), encoding="utf-8")
+    shown = subprocess.run([sys.executable, str(installed / "chef_cli.py"), "config", "show",
+                            "--runtime", "codex", "--role", "dev-small"], env=env,
+                           cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert shown.returncode == 0, shown.stderr
+    report = json.loads(shown.stdout)
+    assert Path(report["defaults"]).is_relative_to(installed)
+    assert report["roles"]["codex"]["dev-small"]["model"] == "gpt-6-luna"
+    assert report["roles"]["codex"]["dev-small"]["effort"] == "medium"
     entries = ("shared/skills/mission.md", "skills/mission/SKILL.md",
                "codex/skills/chef-mission/SKILL.md", "grok/skills/chef-mission/SKILL.md")
     for entry in entries:

@@ -21,7 +21,7 @@ from chef.mission import unit_contracts
 from chef.mission.contracts import StateError, UNIT_HEADER, UNITS_FILE
 from chef.mission.storage import read_table, require_unit
 from chef.verification.contracts import VerificationError
-from chef.workers import backends, policy, profiles, review_results
+from chef.workers import backends, policy, profiles, review_results, role_settings
 from chef.workers.routing import candidate_key, role_name
 from chef.workers.store import Store, request_identity
 from chef.verification.execution import process_owner_alive, process_start
@@ -275,6 +275,25 @@ def prepare(value):
     if problem or (patterns is not None and not allows(patterns, actual_role)):
         raise ValueError(problem or "actualRole is outside agents.allow")
     request["actualRole"] = actual_role
+    stage = request.get("stage", "followup" if request.get("reviewBinding", {}).get("previousReview") else "initial")
+    if stage not in role_settings.STAGES:
+        raise ValueError("stage must be initial, followup or escalated")
+    request["stage"] = stage
+    prepared = role_settings.layers(settings, request)
+    request["explicitRolePreferences"] = {
+        target: any(workers.get(target + "Roles", {}).get(request["role"], {})
+                    for _, workers in prepared[1:]) for target in request["allowedRuntimes"]}
+    request["resolvedRoleSettings"] = {}
+    definition_settings = {**settings, "projectRoles": effective_roles(adapter, request)}
+    for target in request["allowedRuntimes"]:
+        # Missing cross-runtime project roles remain unavailable candidates.
+        try:
+            path, custom = backends.definition_path(target, request["role"], definition_settings)
+        except ValueError:
+            continue
+        definition = {**backends.read_definition(target, path), "path": str(path)} if custom else None
+        request["resolvedRoleSettings"][target] = role_settings.resolve(
+            target, request["role"], definition=definition, stage=stage, prepared=prepared)
     from chef.workers.verification import bind
 
     request["verification"] = bind(request, owner)
@@ -287,6 +306,13 @@ def prepare(value):
         raise ValueError("write workers require an explicit files scope")
     for key in ("requiredTools", "hostTools", "hostRoles"):
         request[key] = string_list(request.get(key, []), key)
+    observed = request.get("hostRoleSettings", {})
+    if not isinstance(observed, dict) or set(observed) - set(request["hostRoles"]):
+        raise ValueError("hostRoleSettings must describe observed hostRoles only")
+    for name, config in observed.items():
+        role_settings.validate_role(owner["runtime"], config, "hostRoleSettings." + name, stage=True)
+        if set(config) != {"model", "effort"}:
+            raise ValueError("hostRoleSettings requires model and effort")
     if (request.get("managedExecution") and request["verification"]
             and not {"Bash", "PowerShell"}.intersection(request["requiredTools"])):
         request["requiredTools"].append("Bash")
@@ -304,7 +330,8 @@ def prepare(value):
                                      "unit": request["unitContract"], "adapter": request["adapterDigest"],
                                      "implementation": request["implementation"]})
     intent = {key: item for key, item in request.items()
-              if key not in ("before", "beforeFiles", "inputDigest", "ownerRuntime", "ownerSession", "ownerPid")}
+              if key not in ("before", "beforeFiles", "inputDigest", "ownerRuntime", "ownerSession", "ownerPid",
+                             "resolvedRoleSettings", "explicitRolePreferences")}
     request["submissionIntent"] = digest(intent)
     request["condition"] = digest({"project": project, "condition": request.get("condition", ""),
                                     "adapter": request["adapterDigest"], "implementation": request["implementation"]})
@@ -315,14 +342,22 @@ def effective_roles(adapter, request):
     return {**adapter.get("roles", {}), ROLE_KEYS[request["role"]]: request["actualRole"]}
 
 
+def worker_settings(adapter, request):
+    result = {**adapter.get("workers", {}), "projectRoles": effective_roles(adapter, request)}
+    result["observedNativeRoles"] = request.get("hostRoleSettings", {})
+    if "resolvedRoleSettings" in request:
+        result["resolvedRoleSettings"] = request["resolvedRoleSettings"]
+    return result
+
+
 def available_candidates(adapter, request, owner):
     allowed = request.get("allowedRuntimes", list(RUNTIMES))
     native_runtime = None if request.get("managedExecution") else owner["runtime"]
-    worker_settings = dict(adapter.get("workers", {}))
+    selected_settings = worker_settings(adapter, request)
     if "accountProfiles" in request:
-        worker_settings["resolvedProfiles"] = {name: row for name, row in request["accountProfiles"].items()
+        selected_settings["resolvedProfiles"] = {name: row for name, row in request["accountProfiles"].items()
                                                if name in request["allowedProfiles"]}
-    candidates = backends.candidates({**adapter, "workers": worker_settings, "roles": effective_roles(adapter, request)},
+    candidates = backends.candidates({**adapter, "workers": selected_settings, "roles": effective_roles(adapter, request)},
                                     request["project"], request["role"],
                                     native=native_runtime, host_tools=request["hostTools"],
                                     allowed_runtimes=allowed)
@@ -333,7 +368,9 @@ def available_candidates(adapter, request, owner):
         if candidate.get("native", candidate["runtime"] == native_runtime):
             if request["actualRole"] not in request["hostRoles"]:
                 candidate.update(available=False, error="native role is not observed in the host role registry")
-            elif not candidate.get("available") and not candidate.get("profile") and request["actualRole"] not in {"chef:" + name for name in ROLE_KEYS}:
+            elif (not candidate.get("available") and not candidate.get("profile")
+                  and not request.get("explicitRolePreferences", {}).get(candidate["runtime"])
+                  and request["actualRole"] not in {"chef:" + name for name in ROLE_KEYS}):
                 candidate.update(available=True, tools=request["hostTools"],
                                  model="unknown", effort="unknown", policy="")
     return candidates
@@ -576,7 +613,7 @@ def supervise(key, token, *, store=None):
             try:
                 result = backends.run(runtime, request["role"], request["prompt"],
                                       cwd=request["project"], owner=owner,
-                                      settings={**adapter.get("workers", {}), "projectRoles": effective_roles(adapter, request),
+                                      settings={**worker_settings(adapter, request),
                                                 **({"activeProfile": record["route"]["binding"]} if record["route"].get("binding") else {})},
                                       timeout=max(1, int(deadline - time.monotonic())), context_dir=run_directory,
                                       cancelled=cancelled, on_start=started)
@@ -699,7 +736,7 @@ def native_result(key, token, result, *, store=None):
             reason = str(error)
     if record["route"].get("policy"):
         config = backends.role_config(record["route"]["runtime"], request["role"],
-                                      {**adapter.get("workers", {}), "projectRoles": effective_roles(adapter, request)})
+                                      worker_settings(adapter, request))
         if backends.role_policy(config) != record["route"]["policy"]:
             reason = "native worker role policy changed before result acceptance"
     if request["role"].removeprefix("chef:") in READ_ONLY and output["after"] != request["before"]:

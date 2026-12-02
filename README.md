@@ -58,6 +58,8 @@ Claude·Codex·Grok 미션은 구현·검증·리뷰 역할을 공통 워커 라
 | Grok | `chef-adapter-init` | `chef-run <작업>` |
 | Hermes | `skill_view(name="chef:adapter-init")` | `skill_view(name="chef:mission")` 후 현재 대화에서 작업 요청 |
 
+역할별 모델·effort 기본값은 `plugins/chef/config/defaults.json`, 개인 override는 `~/.chef/config.json`의 `workers.codexRoles`·`claudeRoles`·`grokRoles`에 둡니다. 전역 파일이 없으면 기본값을 사용하고, 일부 필드만 적으면 나머지는 상속합니다. `python <plugin-root>/chef_cli.py config show`로 최종값·출처·native 등록 차이를 확인합니다. [설정 형식과 적용](plugins/chef/skills/mission/references/cross-runtime-workers.md#역할별-모델과-effort)
+
 개인 어댑터 폴더는 `HAN_ADAPTERS_DIR`로 지정합니다. Codex의 역할 등록과 훅 신뢰를 포함한
 프로젝트 연결 절차는 [설치 안내](docs/install.md#프로젝트-연결)에 있습니다.
 Claude·Codex·Grok 슬롯은 Windows에서 Windows Terminal, POSIX에서 현재 대화형 터미널을 기본 사용합니다.

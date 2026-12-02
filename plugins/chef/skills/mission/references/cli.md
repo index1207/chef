@@ -46,3 +46,7 @@ python "<plugin-root>/chef_cli.py" context --runtime <claude|codex|grok|hermes> 
 ```
 
 기존 테이블은 어댑터의 `documents.schemaCatalog`를 사용한다. 제안 테이블은 `target.state: "proposed"`와 프로젝트 상대 경로인 `target.source`를 지정한다. 두 경로의 JSON 형식은 `{"schema":1,"tables":[{"kind":"db","name":"Book","fields":{"Id":"int"}}]}`이다. `target.sha256`을 주면 기록한 카탈로그 버전과 일치해야 한다. 테이블·필드·타입이 불일치하면 발행·공유가 거부된다. 카탈로그를 제공하지 않았거나 없으면 `unverified`로 보고한다. 키·제약·승인 의미는 해당 프로젝트 검토 절차로 확인한다. 프로젝트가 기존 명령에도 새 입력 규칙을 적용할 때는 `documents.requireSchemaTables: true`를 설정한다. 기존 정본과 이력은 자동으로 이관하지 않는다.
+
+## 모델 설정 조회
+
+`chef config show [--runtime claude|codex|grok] [--role <정규 역할>] [--project <프로젝트>] [--stage initial|followup|escalated]`는 모델·effort·필드 출처·native 등록 차이를 반환한다. `chef config sync-native --runtime codex`는 이미 등록된 기본 Chef 역할의 모델 헤더만 갱신한다. [설정·우선순위·상속](cross-runtime-workers.md#역할별-모델과-effort)

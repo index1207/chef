@@ -18,7 +18,7 @@ def control_read(script, arguments):
         return (
             bool(arguments) and arguments[0] in {"context", "schema", "preflight", "review-open"}
             or command in {("mission", "status"), ("mission", "context"), ("mission", "active"), ("unit", "list"),
-                           ("reference", "show"), ("question", "show"), ("question", "check")}
+                           ("reference", "show"), ("question", "show"), ("question", "check"), ("config", "show")}
         )
     if not same_path(script, LEGACY):
         return False

@@ -20,6 +20,7 @@ def summary(value, store):
               "cancelNative", "instruction", "reviewRecord")
     output = {name: value[name] for name in fields if name in value}
     output["mode"] = value["request"].get("mode", "auto")
+    output["explicitRolePreferences"] = value["request"].get("explicitRolePreferences", {})
     if value["request"].get("managedExecution"):
         output["execution"] = "supervised"
     output["allowedRuntimes"] = value["request"].get("allowedRuntimes", list(controller.RUNTIMES))
@@ -71,6 +72,7 @@ def unit_options(parser):
     parser.add_argument("--mode", choices=controller.MODES, help="choose the eligible worker service")
     parser.add_argument("--profile", help="pin a registered account profile, or auto")
     parser.add_argument("--allowed-profile", action="append", help="restrict eligible registered accounts")
+    parser.add_argument("--stage", choices=("initial", "followup", "escalated"), default=None)
 
 
 def main(argv=None):
@@ -127,6 +129,8 @@ def main(argv=None):
                 request["profile"] = args.profile
             if args.allowed_profile is not None:
                 request["allowedProfiles"] = args.allowed_profile
+            if args.stage is not None:
+                request["stage"] = args.stage
             value = controller.dispatch(request, store=store)
             value = (controller.wait(value["key"], seconds=args.wait_seconds, store=store)
                      if args.wait_seconds else controller.status(value["key"], store=store))
@@ -158,6 +162,8 @@ def main(argv=None):
                 request["profile"] = args.profile
             if args.allowed_profile is not None:
                 request["allowedProfiles"] = args.allowed_profile
+            if args.stage is not None:
+                request["stage"] = args.stage
             value = controller.dispatch(request, store=store)
         elif args.command == "status":
             value = controller.status(args.key, store=store)

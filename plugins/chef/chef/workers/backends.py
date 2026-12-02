@@ -18,7 +18,7 @@ from chef.locations import PLUGIN_ROOT
 from chef.runtimes.hermes import claude
 from chef.runtimes.hermes.workers import extra_arguments
 from chef.runtimes import accounts
-from chef.workers import context, edits, observations, process
+from chef.workers import context, edits, observations, process, role_settings
 
 RUNTIMES = ("claude", "grok", "codex")
 ALIASES = {"research": "researcher", "implement": "dev-medium", "implementSmall": "dev-small",
@@ -66,9 +66,7 @@ def environment(runtime, cwd, settings=None):
     return env
 
 
-def role_config(runtime, role, settings=None):
-    settings = settings or {}
-    role = role_name(role)
+def definition_path(runtime, role, settings):
     project_roles = settings.get("projectRoles", {})
     actual = next((project_roles[key] for key, name in ALIASES.items()
                    if name == role and key in project_roles), "chef:" + role)
@@ -84,6 +82,10 @@ def role_config(runtime, role, settings=None):
         path = PLUGIN_ROOT / "codex/agents" / ("chef-" + definition + ".toml")
     else:
         path = PLUGIN_ROOT / ("agents" if runtime == "claude" else "grok/agents") / (definition + ".md")
+    return path, bool(custom)
+
+
+def read_definition(runtime, path):
     if runtime == "codex":
         value = tomllib.loads(path.read_text(encoding="utf-8"))
         config = {"model": value.get("model", ""), "effort": value.get("model_reasoning_effort", ""),
@@ -95,10 +97,19 @@ def role_config(runtime, role, settings=None):
         header = dict(line.split(":", 1) for line in parts[1].splitlines() if ":" in line)
         config = {"model": header.get("model", "").strip(), "effort": header.get("effort", "").strip(),
                   "instructions": parts[2].strip()}
-    overrides = settings.get(runtime + "Roles", {}).get(role, {})
-    if not isinstance(overrides, dict) or set(overrides) - {"model", "effort"}:
-        raise ValueError("worker role overrides accept model and effort only")
-    config.update(overrides)
+    return config
+
+
+def role_config(runtime, role, settings=None):
+    settings = settings or {}
+    role = role_name(role)
+    path, custom = definition_path(runtime, role, settings)
+    config = read_definition(runtime, path)
+    definition = {**config, "path": str(path)} if custom else None
+    frozen = settings.get("resolvedRoleSettings")
+    resolved = (frozen[runtime] if frozen is not None else role_settings.resolve(
+        runtime, role, project=settings, definition=definition, stage=settings.get("stage", "initial")))
+    config.update(resolved)
     for key in ("model", "effort", "instructions"):
         if not isinstance(config[key], str) or "\x00" in config[key]:
             raise ValueError("invalid worker role " + key)
@@ -109,7 +120,31 @@ def role_config(runtime, role, settings=None):
 
 
 def role_policy(config):
-    return hashlib.sha256(json.dumps(config, sort_keys=True).encode("utf-8")).hexdigest()
+    values = {key: config[key] for key in ("model", "effort", "instructions")}
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def native_settings(runtime, role, settings, *, registered=True):
+    """Read the native definition without treating a preference as proof of application."""
+    path, custom = definition_path(runtime, role_name(role), settings)
+    if runtime == "codex" and not custom and registered:
+        registered = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "agents" / path.name
+        if registered.is_file():
+            path = registered
+    config = read_definition(runtime, path)
+    return {name: config[name] or "inherit" for name in ("model", "effort")}
+
+
+def observed_native_settings(runtime, role, settings):
+    actual = next((settings.get("projectRoles", {})[key] for key, name in ALIASES.items()
+                   if name == role_name(role) and key in settings.get("projectRoles", {})), "chef:" + role_name(role))
+    observed = settings.get("observedNativeRoles", {}).get(actual)
+    # A just-written registration file does not update an already-open session.
+    if observed is not None:
+        return observed
+    bundled = native_settings(runtime, role, settings, registered=False)
+    registered = native_settings(runtime, role, settings)
+    return bundled if registered == bundled else {"model": "unobserved", "effort": "unobserved"}
 
 
 def auth(runtime, cwd, settings=None):
@@ -192,6 +227,13 @@ def candidates(adapter, cwd, role, *, native=None, host_tools=(), allowed_runtim
             item.update(profile=name, priority=active["priority"], binding=active, native=use_native)
         try:
             config = role_config(runtime, role, settings)
+            registered = observed_native_settings(runtime, role, settings) if use_native else None
+            if use_native and any(config[key] != registered[key] for key in ("model", "effort")):
+                # A native role with fixed settings cannot honor this preference.
+                # Use the same service's guarded CLI, never a different model.
+                use_native = False
+                item.update(native=False, nativeSyncRequired=True,
+                            executionReason="native role settings differ from resolved configuration")
             if use_native:
                 item["tools"] = list(host_tools)
                 item["capabilities"] = list(host_tools)
@@ -208,6 +250,7 @@ def candidates(adapter, cwd, role, *, native=None, host_tools=(), allowed_runtim
                         item["tools"].append("Delete")
                     item["capabilities"] = list(item["tools"])
             item.update(available=True, model=config["model"], effort=config["effort"])
+            item["sources"] = config["sources"]
             item["policy"] = role_policy(config)
             if active is not None:
                 item["accountKey"] = active["accountKey"]
@@ -322,7 +365,7 @@ def command(runtime, executable, role, config, cwd, directory, settings, *, prob
                 "-c", 'forced_login_method="chatgpt"', "-c", "developer_instructions=" + json.dumps(config["instructions"])]
         if config["model"] not in ("", "inherit"):
             argv.extend(("--model", config["model"]))
-        if config["effort"]:
+        if config["effort"] not in ("", "inherit"):
             argv.extend(("-c", "model_reasoning_effort=" + json.dumps(config["effort"])))
         argv += extra_arguments({"workers": settings})
         if config.get("resume") and not probe:
@@ -350,7 +393,7 @@ def command(runtime, executable, role, config, cwd, directory, settings, *, prob
             argv.extend(("--json-schema", json.dumps(edits.SCHEMA)))
     if config["model"] not in ("", "inherit"):
         argv.extend(("--model", config["model"]))
-    if config["effort"]:
+    if config["effort"] not in ("", "inherit"):
         argv.extend(("--reasoning-effort", config["effort"]))
     return argv
 

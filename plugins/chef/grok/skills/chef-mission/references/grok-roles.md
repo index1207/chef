@@ -35,7 +35,7 @@ native manifest는 `<plugin-root>/grok/agents` 폴더를 등록한다. 각 `.md`
 
 ## 역할 정책
 
-어댑터 `rolePolicy`(`runtimes.grok.rolePolicy`가 최상위 값을 덮는다)는 mission 스킬이 역할을 파견할 때만 적용한다. Grok 역할은 정의가 이미 `model: inherit`이고 깊이 1이라 `model: "inherit"`와 `subagents: false`는 추가 동작 없이 이미 충족된다.
+어댑터 `rolePolicy`(`runtimes.grok.rolePolicy`가 최상위 값을 덮는다)는 mission 스킬이 역할을 파견할 때만 적용한다. Grok 기본 역할은 `model: inherit`이며 깊이는 1이다. 모델·effort의 실제 선택은 공통 config 계약을 따른다. 명시적 역할 설정이 없으면 기존 `rolePolicy.model`의 native 상속 동작을 유지한다. 상속은 역할별 `model: "inherit"`로 지정한다.
 `model: "definition"`이나 `subagents: true`여도 이 문서의 Grok 정의대로 실행한다. 정의의 모델·effort를 정책으로 바꾸지 않고 자식 파견을 열지도 않는다. 실제 자식의 모델은 위 방법으로 확인해 보고한다.
 
 ## 실제 도구로 실행
@@ -89,3 +89,5 @@ Low만 남으면 코디네이터가 `verification-workflow.md`의 closed-low 조
 읽기 전용은 역할 지시이며 별도 샌드박스 보장이 아니다. reviewer가 반환한 완성 본문은 코디네이터가 실제 근거 파일에 반영하고 `review`로 기록한다.
 검증자는 지정된 실행기의 receipt·결과·로그만 만들고 코디네이터의 상태·승인·완료 기록을 쓰지 않는다.
 최신 유효 receipt와 독립 clean 리뷰 또는 코디네이터 closed-low·완료 조건 증거를 모두 확인한 코디네이터만 `complete`를 호출한다.
+
+모델·effort는 `config/defaults.json`에서 시작해 전역·프로젝트·요청 설정을 합친다. `chef config show --runtime grok`로 최종값과 출처를 확인한다. native 역할 헤더와 다른 설정이면 dispatcher는 같은 서비스의 외부 CLI 워커를 사용하므로 native 역할을 추가로 띄우지 않는다. [공통 설정 계약](../../../../skills/mission/references/cross-runtime-workers.md#역할별-모델과-effort)

@@ -63,6 +63,47 @@ def choose(monkeypatch, target):
     return calls
 
 
+def test_model_preferences_are_frozen_for_supervised_work(project, monkeypatch):
+    project.global_config.parent.mkdir(parents=True)
+    project.global_config.write_text(json.dumps({"workers": {"mode": "codex",
+        "codexRoles": {"dev-medium": {"model": "fictional-model", "effort": "medium"}}}}))
+    monkeypatch.setattr(controller.backends, "auth", lambda *args: "fictional-cli")
+    job = controller.dispatch({**project.request(), "managedExecution": True},
+                              store=project.store, launch=lambda *args: None)
+    assert job["route"]["model"] == "fictional-model"
+    assert job["route"]["sources"]["effort"] == str(project.global_config)
+    project.global_config.write_text("invalid JSON after dispatch")
+
+    def run(runtime, role, prompt, **options):
+        config = controller.backends.role_config(runtime, role, options["settings"])
+        assert (config["model"], config["effort"]) == ("fictional-model", "medium")
+        assert controller.backends.role_policy(config) == options["owner"]["expectedPolicy"]
+        return {"ok": True}
+
+    monkeypatch.setattr(controller.backends, "run", run)
+    finished = controller.supervise(job["key"], job["token"], store=project.store)
+    assert finished["status"] == "completed"
+
+
+def test_invalid_model_settings_fail_before_service_probes(project, monkeypatch):
+    project.global_config.parent.mkdir(parents=True)
+    project.global_config.write_text('{"workers":{"codexRoles":{"dev-small":{"effort":"typo"}}}}')
+    monkeypatch.setattr(controller.backends, "auth", lambda *args: pytest.fail("authentication before validation"))
+    with pytest.raises(ValueError, match="effort"):
+        controller.dispatch(project.request(), store=project.store, launch=lambda *args: None)
+
+
+def test_native_retry_preserves_the_original_model_snapshot(project, monkeypatch):
+    monkeypatch.setattr(controller.backends, "auth", lambda *args: "fictional-cli")
+    request = {**project.request(owner="codex"), "mode": "codex"}
+    first = controller.dispatch(request, store=project.store, launch=lambda *args: None)
+    project.global_config.parent.mkdir(parents=True)
+    project.global_config.write_text('{"workers":{"codexRoles":{"dev-medium":{"effort":"medium"}}}}')
+    retried = controller.dispatch(request, store=project.store, launch=lambda *args: None)
+    assert retried["key"] == first["key"] and not retried["created"]
+    assert retried["request"]["resolvedRoleSettings"]["codex"]["effort"] == "high"
+
+
 def account_candidates(project, monkeypatch, runtime="claude"):
     definitions = {name: {"runtime": runtime, "priority": priority,
                           "profileDir": str(project.root.parent / name)}

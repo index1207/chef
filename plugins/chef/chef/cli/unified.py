@@ -23,6 +23,7 @@ GROUPS = {
     "doctor": "chef.cli.doctor",
     "distill": "chef.cli.distill",
     "worker": "chef.workers.cli",
+    "config": "chef.workers.config_cli",
     "guard-check": "chef.cli.check_guard",
     "grok-state": "chef.runtimes.grok.state",
     "usage": "chef.mission.usage",

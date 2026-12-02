@@ -311,7 +311,7 @@ PoC 명세와의 일치로 쓴다.
 
 지정된 역할이 없거나 실행에 실패하면 다른 역할·모델로 대신하거나 역할 본문을 범용 에이전트에 붙이지 않는다. 근거·미완료 범위를 반환하고 해당 단계를 미확인으로 둔다. 런타임 계약의 기본 역할은 어댑터 설정이 없을 때만 쓴다.
 
-**역할 정책** — 어댑터 `rolePolicy`는 이 스킬의 역할 파견에만 적용한다. 없거나 키가 없으면 `model: "definition"`, `subagents: true`다. 스킬 밖 직접 호출과 역할 정의 파일은 바꾸지 않는다. 모델 상속·기본 역할·하위 파견의 구체적 적용은 런타임 진입점의 실행 계약을 따른다.
+**역할 정책** — 모델·effort는 [공통 워커 설정](../../skills/mission/references/cross-runtime-workers.md#역할별-모델과-effort)의 config 해석 결과를 따른다. 개인·프로젝트·요청에서 역할별 설정을 명시하지 않은 native 파견은 기존 `rolePolicy.model`의 런타임별 상속 규칙을 유지한다. 명시적 역할 설정이 있으면 config를 우선하며 새 상속 설정은 역할별 `model: "inherit"`로 지정한다. `rolePolicy.subagents`와 역할·하위 파견 제한은 유지한다.
 
 1. **작업 단위 준비** — 위 조건에 맞는 단위마다 `adapter.md` 절차로 CL·브랜치를 만들고 `unit set <id> --status doing --unit <CL>`.
    맞는 단위가 여럿이면 준비를 모두 마친 뒤 2를 한 번에 파견한다. `after`가 안 끝났으면 CLI가 거부한다. `started`는 CLI가 적는다.

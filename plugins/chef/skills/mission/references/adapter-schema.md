@@ -230,7 +230,7 @@ PC마다 다른 값은 같은 폴더의 `local.json`에 둔다. 깊은 병합으
 | `workers.hermesRoles` | 선택. Hermes 기본 backend의 역할별 `model`·`provider` 문자열 라우팅 지정. 지정하지 않은 값은 활성 Hermes 프로필 설정을 사용한다. 역할 키는 `researcher`, `dev-small`, `dev-medium`, `verifier`, `code-reviewer`, `reviewer-small` 또는 `chef:` 접두 이름이다 |
 | `workers.readOnlySources` | 선택. Hermes native 워커에게 슬롯 밖 읽기를 허용할 정규 절대 파일 경로 → SHA-256 사전. 정확한 파일만 허용하며 디렉터리·링크·외부 쓰기는 허용하지 않는다. 준비 검사와 매 읽기에서 해시를 확인한다 |
 | `workers.roleContracts` | 선택. Chef 역할별 `{path, sha256, modelPolicy}`. 슬롯 상대 TOML의 지침과 `definition`·`inherit` 정책을 연결한다. native 실행은 지침 본문을 주입하고 고정 model을 실제 실행에 적용·대조한다. Hermes 워커별 effort는 두지 않으며 TOML의 `model_reasoning_effort`는 가져오지 않는다. reasoning 설정은 Hermes 호스트를 따른다 |
-| `workers.claudeRoles` | 선택. Hermes `claude` backend의 역할별 `model`·`effort` 지정. effort는 `low`·`medium`·`high`·`max`. 기본값은 설치된 Chef 역할 정의를 따른다. 로그인된 Claude CLI와 설치된 Chef hook 확인이 필요하다 |
+| `workers.claudeRoles` | 선택. 공통 라우터의 역할별 `model`·`effort`·`stages` 지정은 [공통 설정](cross-runtime-workers.md#역할별-모델과-effort)을 따른다. Hermes 전용 `claude` backend는 기존 역할별 `model`·`effort` 지정을 유지한다. effort는 `low`·`medium`·`high`·`max`. 기본값은 설치된 Chef 역할 정의를 따른다. 로그인된 Claude CLI와 설치된 Chef hook 확인이 필요하다 |
 | `workers.claudeSettings` | 선택. Hermes `claude` backend용 인증 설정 JSON 파일의 절대 경로. 전체 사용자·프로젝트 설정을 불러오지 않는다. `env`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`, `forceLoginMethod`, `forceLoginOrgUUID`, `modelOverrides`만 허용한다. 개인 `local.json`에 경로를 두고 대상 JSON은 저장소 밖에 비공개로 보관한다 |
 | `workers.attachments.<이름>` | 선택. Hermes의 명명된 외부 worker backend 설정. backend 이름은 소문자 영숫자 또는 하이픈으로 시작하는 형식이며 항목은 `{"command":["/절대/실행파일","인자"]}`만 받는다. 실행 파일은 schema 1 JSONL `chef-tools-v1` 프로토콜을 구현해야 한다. 도구 요청은 같은 native 작업 가드를 통과하지만 bridge 실행 파일과 자식 프로세스는 신뢰 경계이며 OS sandbox가 아니다 |
 | `workers.guardCommand` | 선택. Hermes의 Codex 역할 워커 도구 호출마다 Chef의 워커 PreToolUse 훅이 실행할 프로젝트 검사 argv 배열. 표준 입력으로 정규화한 훅 payload JSON(`session_id`=소유 Hermes 세션, `agent_id`=`chef-codex-worker`, `han_runtime`=`hermes`)을 받는다. 출력이 없거나 `permissionDecision: allow`면 허용하고, deny·block 결정, 그 밖의 출력, 0이 아닌 종료, 실행 실패, 8초 초과는 거부한다. 명령은 위임 시작 시 워커 문맥에 고정한다. 실행 파일이 없으면 위임을 인증 전에 거부한다. Claude 역할 워커는 별도의 Chef hook을 사용한다 |
@@ -474,3 +474,5 @@ Hermes는 `runtimes.hermes`에 런타임 덮어쓰기를 두고 위 OS·런타�
 - copy와 link의 `--dry-run`은 파일·링크·폴더를 만들지 않는다.
 
 캐시 copy에 `--source-fingerprint <json>`과 `--expected-fingerprint <json>`를 함께 지정하면 metadata를 먼저 비교한다. `os`(`platform.system().lower()`), `architecture`(`platform.machine().lower()`), `toolVersion`, `backend`, `inputs`의 비어 있지 않은 문자열과 전체 JSON 내용이 같아야 한다. `inputs`에는 프로젝트가 계산한 입력 digest를 기록한다. 누락·파손·불일치는 복사를 생략하고 exit 0을 반환하므로, 다음 import 단계는 항상 실행하도록 구성한다. 일반 소스 복사에는 fingerprint 옵션을 붙이지 않는다. 예시 `adapters/example/cache-copy.example.json`은 선택적인 Library 캐시 단계이며 실제 빌드 도구와 fingerprint 생성은 개인 어댑터에 둔다.
+
+`workers.codexRoles`·`workers.grokRoles`는 공통 라우터에서 같은 역할별 model·effort·stages 형식을 사용한다. 개인 전역값보다 프로젝트값이 우선하며 실제값은 `chef config show --runtime <현재 런타임> --project <root>`로 조회한다.

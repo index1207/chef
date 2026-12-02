@@ -248,10 +248,11 @@ def command_for(path, role, config, *, settings_path, probe=False, tools=None):
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
             "--tools", ",".join(tools), "--allowedTools", ",".join(tools),
             "--disallowedTools", "Agent,Task", "--no-session-persistence",
-            "--effort", config["effort"],
             "--append-system-prompt", config["instructions"]]
     if config["model"] not in ("", "inherit"):
         command.extend(("--model", config["model"]))
+    if config["effort"] not in ("", "inherit"):
+        command.extend(("--effort", config["effort"]))
     return command
 
 

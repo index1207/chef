@@ -5,12 +5,12 @@ Codex는 플러그인의 이 폴더를 사용자 에이전트 폴더로 자동 �
 
 | 역할 | 등록 이름 | 정의 파일 |
 | --- | --- | --- |
-| research | `chef:researcher` | `codex/agents/chef-researcher.toml`, 모델·추론 수준은 부모 상속 |
-| implement | `chef:dev-medium` | `codex/agents/chef-dev-medium.toml`, GPT-6.1 Sol / high 고정 |
-| implementSmall | `chef:dev-small` | `codex/agents/chef-dev-small.toml`, GPT-6 Luna / high 고정 |
-| verify | `chef:verifier` | `codex/agents/chef-verifier.toml`, GPT-6 Luna / high 고정 |
-| review, audit | `chef:code-reviewer` | `codex/agents/chef-code-reviewer.toml`, 모델·추론 수준은 부모 상속 |
-| reviewSmall(좁은 재리뷰, 뜻·승인 범위가 그대로인 작은 문서 변경의 첫 리뷰) | `chef:reviewer-small` | `codex/agents/chef-reviewer-small.toml`, GPT-6.1 Terra / high 고정 |
+| research | `chef:researcher` | `codex/agents/chef-researcher.toml`, 모델·effort는 기본 config 참조 |
+| implement | `chef:dev-medium` | `codex/agents/chef-dev-medium.toml`, 모델·effort는 기본 config 참조 |
+| implementSmall | `chef:dev-small` | `codex/agents/chef-dev-small.toml`, 모델·effort는 기본 config 참조 |
+| verify | `chef:verifier` | `codex/agents/chef-verifier.toml`, 모델·effort는 기본 config 참조 |
+| review, audit | `chef:code-reviewer` | `codex/agents/chef-code-reviewer.toml`, 모델·effort는 기본 config 참조 |
+| reviewSmall(좁은 재리뷰, 뜻·승인 범위가 그대로인 작은 문서 변경의 첫 리뷰) | `chef:reviewer-small` | `codex/agents/chef-reviewer-small.toml`, 모델·effort는 기본 config 참조 |
 
 옛 이름 `chef_researcher`·`chef_developer_small`·`chef_developer_medium`·`chef_verifier`·`chef_code_reviewer`·`chef_reviewer_small`은 위 `chef:*` 이름으로 읽는다. 새로 등록할 때는 `chef:*`만 쓴다.
 
@@ -31,19 +31,15 @@ finding은 고정 id·`severity`·원인·이전 해소 근거로 연결하며 �
 Low만 남으면 코디네이터가 `verification-workflow.md`의 closed-low 조건(비회귀, 지적 줄 범위·계약 불변, 연속 금지, 리뷰 중 입력 변경 없음)을 확인하고 diff로 해소를 확인해 `closed-low`로 닫으며 reviewer를 다시 띄우지 않는다. 조건이 안 되면 독립 재리뷰를 하거나 사용자에게 묻는다.
 3라운드·timebox 상한에는 남은 원인·참조 누락·회귀·판단·수정과 검증을 진단해 반환한다.
 
-research와 review의 모델·추론 수준은 부모 설정을 상속한다. implement는 `gpt-6.1-sol`과 high,
-implementSmall과 verify는 `gpt-6-luna`와 high, 작은 리뷰(`chef:reviewer-small`)는 `gpt-6.1-terra`와 high로 고정한다. 고정값은 등록된 역할 정의(TOML)가 정하며 어댑터 `rolePolicy.model`이 `inherit`여도 정의의 값이 적용된다(아래 역할 정책).
-고정 모델·추론 수준을 지정할 수 없으면 다른 모델로 대신 실행하지 않고 코디네이터에게 미확인으로 반환한다.
-실행 중 모델 전환·자동 승격은 하지 않는다.
-그 밖의 별도 모델은 사용자나 프로젝트 설정이 정한 경우만 쓴다.
+모델·effort의 정본은 `config/defaults.json`이며 표의 값은 기본 배정이다. 전역·프로젝트·요청 override는 [공통 설정 계약](cross-runtime-workers.md#역할별-모델과-effort)을 따른다. `chef config show --runtime codex`로 최종값·출처·native 등록 차이를 확인한다.
+등록된 native 역할이 최종 설정과 같을 때만 native로 파견한다. 다르면 같은 서비스의 외부 CLI 워커로 정확한 설정을 전달한다. `chef config sync-native --runtime codex`는 기존 Chef 등록 파일의 모델·effort만 갱신하며 세션 재시작 후 native로 사용할 수 있다. 역할·모델을 임의로 바꾸거나 자동 승격하지 않는다.
 읽기 전용은 역할 지시이며 별도 샌드박스를 뜻하지 않는다. 권한은 부모 세션에서 상속한다.
 
 ## 역할 정책
 
 어댑터 `rolePolicy`(`runtimes.codex.rolePolicy`가 최상위 값을 덮는다)는 mission 스킬이 역할을 파견할 때만 적용한다. 직접 호출과 TOML의 모델 값은 바꾸지 않는다. 없으면 `model: "definition"`, `subagents: true`다.
 
-- `model: "inherit"` — 등록된 역할은 TOML의 모델이 적용되므로 부모 상속을 지킬 수 없다. 코디네이터가 그 사실을 보고한다.
-- `model: "definition"` — 위 고정을 따른다.
+- 개인·프로젝트·요청에 명시적 역할 설정이 없으면 기존 `rolePolicy.model`의 동작을 유지한다. `inherit`여도 등록된 TOML의 고정 모델이 적용되므로 부모 상속을 지킬 수 없다는 사실을 보고한다. 새 역할별 설정이 있으면 그것을 우선하며 `model: "inherit"`로 CLI 기본 설정을 선택할 수 있다.
 - `subagents: false` — `chef:dev-medium`(과 `roles`가 가리키는 같은 계열 역할)의 브리프에 "하위 에이전트를 띄우지 않는다. 나눠야 하면 단위·파일 경계·계약을 담은 분할안을 부모에게 반환한다"를 넣는다. TOML은 기본(허용)을 유지하고 브리프의 금지 지시를 따른다. 도구로 막는 강제 차단이 아니다.
 
 역할 파견은 `codex/agents/*.toml`을 `~/.codex/agents/`에 복사해 등록한 이름이 전제다. 등록하지 않으면 위 규칙대로 사용자에게 알린다.
