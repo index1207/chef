@@ -1,6 +1,6 @@
 ---
 name: chef-doctor
-description: "Grok Bot이 chef 어댑터를 못 찾거나 조회 환경이 안 맞을 때 쓴다. 발견 순서와 HAN_ADAPTERS_DIR, HAN_REPO를 확인하고 읽기 전용으로 끝낸다. 실행은 이 진단 다음의 별도 단계다."
+description: "Grok Bot이 chef 어댑터를 못 찾거나 조회 환경이 안 맞을 때 쓴다. 전역 config를 초기화·누락 보완하고 발견 순서와 HAN_ADAPTERS_DIR, HAN_REPO를 점검한다. 전역 config 외에는 읽기 전용이다. 실행은 이 진단 다음의 별도 단계다."
 ---
 
 # Grok doctor
@@ -17,7 +17,7 @@ description: "Grok Bot이 chef 어댑터를 못 찾거나 조회 환경이 안 �
 ## Grok 조회 진단
 
 `chef-status`의 `snapshot`이 종료 코드 2이거나, 어느 어댑터를 읽는지 불확실할 때 이 스킬로 원인을 가른다.
-파일을 만들거나 고치지 않는다. Claude·Codex 플러그인 갱신으로 이 문제를 풀지 않는다.
+`chef doctor --runtime grok`로 공통 전역 config를 먼저 생성·점검한다. 전역 config 초기화·누락 보완 외에는 파일을 만들거나 고치지 않는다. Claude·Codex 플러그인 갱신으로 조회 문제를 풀지 않는다.
 이 스킬은 봇을 깨우지 않는다. 실행이 필요하면 진단 뒤에 코디네이터가 `chef-mission-brief`로 메인 또는 슬롯의 실행 봇을 깨운다.
 
 ## 순서

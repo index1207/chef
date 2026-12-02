@@ -9,8 +9,9 @@ from chef.workers import profiles
 MODES = ("auto", "native", *RUNTIMES)
 
 
-def resolve(request, settings, *, owner_runtime, role):
-    global_workers = user_config.read().get("workers", {})
+def resolve(request, settings, *, owner_runtime, role, global_workers=None):
+    if global_workers is None:
+        global_workers = user_config.read().get("workers", {})
     if not isinstance(global_workers, dict):
         raise ValueError("global workers must be an object")
     layers = (global_workers, settings, request)

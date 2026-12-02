@@ -83,6 +83,56 @@ def test_file_conflict_blocks_the_same_scope_only(project, monkeypatch):
     assert other["created"] is True
 
 
+def test_routing_and_model_selection_use_one_global_snapshot(project, monkeypatch):
+    project.global_config.parent.mkdir(parents=True, exist_ok=True)
+    project.global_config.write_text(json.dumps({"workers": {"mode": "codex",
+        "codexRoles": {"dev-medium": {"model": "snapshot-model", "effort": "high"}}}}))
+    original = controller.policy.resolve
+
+    def change_after_routing(*args, **kwargs):
+        result = original(*args, **kwargs)
+        value = json.loads(project.global_config.read_text())
+        value["workers"]["mode"] = "claude"
+        value["workers"]["codexRoles"]["dev-medium"]["model"] = "later-model"
+        project.global_config.write_text(json.dumps(value))
+        return result
+
+    monkeypatch.setattr(controller.policy, "resolve", change_after_routing)
+    request, _, _ = controller.prepare(project.request())
+    assert request["allowedRuntimes"] == ["codex"]
+    assert request["resolvedRoleSettings"]["codex"]["model"] == "snapshot-model"
+
+
+@pytest.mark.parametrize("observed", [None, {"model": "claude-sonnet-5-5[1m]", "effort": "high"}])
+def test_observed_host_only_custom_role_requires_the_global_model_settings(project, monkeypatch, observed):
+    project.adapter["roles"] = {"implement": "example-native-builder"}
+    monkeypatch.setattr(controller.backends, "candidates", lambda *args, **kwargs: [
+        {"runtime": runtime, "available": False, "roles": ["dev-medium"], "tools": [],
+         "error": "custom role has no foreign definition"} for runtime in controller.RUNTIMES])
+    request = {**project.request(), "hostRoles": ["example-native-builder"]}
+    if observed is None:
+        with pytest.raises(ValueError, match="no available worker"):
+            controller.dispatch(request, store=project.store)
+        return
+    request["hostRoleSettings"] = {"example-native-builder": observed}
+    job = controller.dispatch(request, store=project.store, launch=lambda *args: pytest.fail("native work is not launched"))
+    assert job["native"] is True
+    assert job["actualRole"] == "example-native-builder"
+    assert job["route"].get("policy") == ""
+
+
+def test_existing_job_remains_inspectable_when_global_model_config_is_damaged(project, capsys):
+    from chef.cli import unified
+
+    job = controller.dispatch(project.request(), store=project.store, launch=lambda *args: None)
+    project.global_config.write_text("damaged JSON", encoding="utf-8")
+    assert unified.main(["worker", "--home", str(project.store.root), "status", "--key", job["key"]]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["key"] == job["key"]
+    assert "global config" in captured.err
+    assert project.global_config.read_text(encoding="utf-8") == "damaged JSON"
+
+
 def test_foreign_owner_and_unknown_unit_are_rejected_before_probe(project, monkeypatch):
     request = project.request()
     monkeypatch.setattr(controller.backends, "candidates", lambda *args, **kwargs: pytest.fail("not admitted"))

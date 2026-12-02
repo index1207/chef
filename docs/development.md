@@ -22,7 +22,7 @@
 | 개발·구조 검사 도구 | `tools/` |
 
 공통 계약은 공유 절차에서 관리하고 런타임 진입점은 도구·역할·경로 차이만 둡니다.
-역할의 기본 모델·effort는 `plugins/chef/config/defaults.json`, 최종 설정은 `chef config show`로 확인합니다. native 역할 헤더는 기본 config에서 생성합니다.
+실제 모델·effort는 `~/.chef/config.json` 한 파일에서 읽고 `chef config show`로 확인합니다. 최초 생성용 `plugins/chef/templates/user-config.json`은 이미 생성된 전역 파일의 실행 기본값으로 사용하지 않습니다. native 등록 기준 헤더는 초기 템플릿에서 생성합니다.
 구조를 바꿀 때는 [개발 구조와 호환성 계약](architecture.md)을 따릅니다.
 기존 `scripts/`와 훅 경로는 호환 진입점이며 기능 구현을 추가하지 않습니다.
 
@@ -85,7 +85,7 @@ python plugins/chef/chef_cli.py guard-check --runtime codex <어댑터 이름>
 
 `tools/check_shared.py`는 공통 스킬·런타임 링크·참조 포인터를 검사합니다.
 이 도구의 `--write`는 Codex 참조 포인터를 갱신합니다. 공통 절차의 사본을 런타임 폴더에 추가하지 않습니다.
-`tools/generate_role_defaults.py`는 native 역할 헤더와 기본 config의 일치를 검사합니다. 기본 모델을 바꾸면 `--write`로 역할 헤더를 갱신하고 Claude 장기 프로필도 다시 생성합니다.
+`tools/generate_role_defaults.py`는 native 역할 헤더와 최초 생성 템플릿의 일치를 검사합니다. 최초 배정 템플릿을 바꾸면 `--write`로 역할 헤더를 갱신하고 Claude 장기 프로필도 다시 생성합니다.
 `tools/generate_claude_profiles.py`는 Claude 장기 대기용 역할의 캐시 설정만 원본 역할에 덧붙입니다.
 원본 역할을 바꿨으면 `--write`로 프로필을 다시 생성하며, 검사 모드는 다른 모델·effort·도구·본문으로의 drift를 거부합니다.
 호환 스크립트의 정본 목록은 `tools/entrypoints.json`입니다. 경로·대상·기본 런타임을 바꿀 때는

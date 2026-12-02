@@ -1,4 +1,4 @@
-"""Keep bundled native model headers synchronized with config/defaults.json."""
+"""Generate baseline native headers from the first-install template, never user preferences."""
 
 import argparse
 import sys
@@ -12,7 +12,7 @@ from chef.workers.config_cli import render
 
 
 def generate(write=False):
-    defaults = role_settings.layers(global_workers={})
+    defaults = [(str(role_settings.template_path()), role_settings.initial_config()["workers"])]
     mismatches = []
     for runtime in role_settings.RUNTIMES:
         for role in role_settings.ROLES:

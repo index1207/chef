@@ -41,7 +41,7 @@ Claude·Codex·Grok·Hermes의 등록 형식과 도구 차이는 런타임 경�
 
 `chef.workers.policy`는 사용자 전역 `~/.chef/config.json`과 프로젝트·요청 설정에서 `mode`, 허용 서비스 `runtimes`, 역할별 서비스 고정 `roleRouting`을 해석한다. 충돌과 형식 오류는 인증 전에 거부하며 선택된 정책·최종 허용 목록을 작업 요청에 저장한다. 후보 조회와 rate-limit 대체는 이 저장된 범위를 사용한다. 전역 설정 변경은 새 파견부터 적용하고 진행 중 작업의 범위를 바꾸지 않는다.
 
-`chef.workers.role_settings`는 배포 기본 config와 전역·프로젝트·요청의 모델·effort를 필드별로 해석하고 출처를 보관한다. 프로젝트 사용자 정의 역할은 개인 선호보다 우선한다. 해석 결과를 admission 요청에 저장하며 supervisor와 대체 후보는 이 snapshot을 사용한다. native 헤더가 맞지 않으면 같은 서비스의 외부 CLI로 적용한다. `config show`는 실제 역할 정의와의 차이를 보여 주고 Codex `config sync-native`는 기존 등록 파일의 모델 헤더만 갱신한다.
+`chef.workers.role_settings`는 `~/.chef/config.json` 한 파일만 모델·effort의 실행 권위로 사용한다. 최초 생성과 구형 파일 보완은 `templates/user-config.json`으로 수행하며 완료 후에는 설치본 템플릿을 읽지 않는다. 초기화는 공유 잠금과 원자적 저장을 사용하고 기존 값·계정·라우팅은 보존한다. SessionStart와 실제 CLI 사용에서 초기화하며 doctor는 누락 항목도 보완한다. 형식 오류·미지원 configVersion은 덮어쓰지 않고 실패한다. 프로젝트 역할 헤더는 지침과 native 제약 확인에만 사용한다. 선택한 모델·effort를 요청에 고정해 supervisor와 대체 후보가 재사용한다. `config show`는 공통 파일과 native 차이를 보여 주며 Codex sync-native는 기존 등록 헤더만 전역 파일에 맞춘다.
 
 `chef.workers.profiles`는 개인 설정의 다중 계정을 등록하고 접수 시 로그인 공간과 우선순위를 고정한다.
 `chef.runtimes.accounts`는 각 CLI의 로그인 공간 환경변수와 관찰 계정 ID 해시를 담당한다. 후보는

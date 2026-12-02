@@ -41,7 +41,8 @@ def render(runtime, source, config):
 
 
 def inspect(runtime=None, role=None, *, project=None, stage="initial"):
-    result = {"defaults": str(role_settings.defaults_path()), "global": str(user_config.path()),
+    initialized = role_settings.ensure_global()
+    result = {"global": str(user_config.path()), "initialization": initialized["status"],
               "globalExists": user_config.path().is_file(), "stage": stage, "adapters": {}, "roles": {}}
     for target in ((runtime,) if runtime else role_settings.RUNTIMES):
         adapter = {}
@@ -52,23 +53,27 @@ def inspect(runtime=None, role=None, *, project=None, stage="initial"):
         result["roles"][target] = {}
         for selected in ((backends.role_name(role),) if role else role_settings.ROLES):
             settings = {**adapter.get("workers", {}), "projectRoles": adapter.get("roles", {}), "stage": stage}
-            config = backends.role_config(target, selected, settings)
-            registered = backends.native_settings(target, selected, settings)
-            bundled = backends.native_settings(target, selected, settings, registered=False)
+            config = role_settings.resolve(target, selected, stage=stage)
             result["roles"][target][selected] = {
                 **{key: config[key] for key in ("model", "effort", "sources")},
-                "nativeSettings": registered,
-                "nativeSyncRequired": any(config[key] != registered[key] for key in ("model", "effort")),
-                "nativeObservationRequired": any(config[key] != bundled[key] or registered[key] != bundled[key]
-                                                 for key in ("model", "effort")),
-                "legacyNativeModelPolicy": adapter.get("rolePolicy", {}).get("model", "definition"),
             }
+            row = result["roles"][target][selected]
+            try:
+                registered = backends.native_settings(target, selected, settings)
+                bundled = backends.native_settings(target, selected, settings, registered=False)
+                row.update(nativeSettings=registered,
+                    nativeSyncRequired=any(config[key] != registered[key] for key in ("model", "effort")),
+                    nativeObservationRequired=any(config[key] != bundled[key] or registered[key] != bundled[key]
+                                                  for key in ("model", "effort")))
+            except (OSError, ValueError, KeyError) as error:
+                row.update(nativeSyncRequired=True, nativeError=str(error))
     return result
 
 
 def sync_codex():
     """Only change model fields in existing, uncustomized Chef registrations."""
     directory = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "agents"
+    role_settings.ensure_global()
     preferences = user_config.path().read_bytes() if user_config.path().exists() else None
     prepared = role_settings.layers()
     planned = []
@@ -115,6 +120,6 @@ def main(argv=None):
                  inspect(args.runtime, args.role, project=args.project, stage=args.stage))
         print(json.dumps(value, ensure_ascii=False))
         return 0
-    except (OSError, ValueError, KeyError, UsageError, GuardOff) as error:
+    except (OSError, ValueError, KeyError, RuntimeError, UsageError, GuardOff) as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=False))
         return 1
