@@ -36,6 +36,94 @@ def levels(report, area):
     return [row["level"] for row in report.rows if row["area"] == area]
 
 
+def synthetic_role(tmp_path, runtime, text=None):
+    path = tmp_path / ("analysis.toml" if runtime == "codex" else "analysis.md")
+    if text is None:
+        text = ('developer_instructions = "Read assigned inputs and report evidence."\n' if runtime == "codex"
+                else '---\nmodel: inherit\neffort: high\n---\nRead assigned inputs and report evidence.\n')
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex", "grok"])
+def test_doctor_catches_missing_custom_role_even_when_guards_pass(tmp_path, runtime):
+    adapters, _ = make_registry(tmp_path)
+    write_role_policy(adapters, {"roles": {"research": "analysis-role"}})
+    report = doctor.Report()
+    doctor.check_adapter(report, "t", str(adapters / "t/adapter.json"), [], runtime)
+    assert levels(report, "guard-cases") == ["OK"]
+    assert levels(report, "worker-roles").count("FAIL") == 1
+    assert any("analysis-role" in row["text"] and "target runtime definition" in row["text"]
+               for row in report.rows if row["level"] == "FAIL")
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex", "grok"])
+def test_doctor_checks_effective_local_runtime_role_mapping_without_writing(tmp_path, runtime):
+    adapters, _ = make_registry(tmp_path)
+    path = synthetic_role(tmp_path, runtime)
+    local = {"runtimes": {runtime: {"roles": {"research": "analysis-role"},
+             "workers": {"roleDefinitions": {runtime: {"analysis-role": str(path)}}}}}}
+    write_role_policy(adapters, local=local)
+    local_path = adapters / "t/local.json"
+    before = local_path.read_bytes(), path.read_bytes()
+    report = doctor.Report()
+    doctor.check_adapter(report, "t", str(adapters / "t/adapter.json"), [], runtime)
+    assert not report.failed
+    assert any("analysis-role" in row["text"] for row in report.rows if row["area"] == "worker-roles")
+    assert before == (local_path.read_bytes(), path.read_bytes())
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex", "grok"])
+@pytest.mark.parametrize("problem", ["missing", "relative", "directory", "malformed", "empty"])
+def test_doctor_rejects_unusable_role_paths_and_instructions(tmp_path, runtime, problem):
+    path = synthetic_role(tmp_path, runtime)
+    if problem == "missing":
+        path.unlink()
+    elif problem == "relative":
+        path = Path("analysis.toml")
+    elif problem == "directory":
+        path = tmp_path
+    elif problem == "malformed":
+        path.write_text("invalid role definition", encoding="utf-8")
+    elif problem == "empty":
+        synthetic_role(tmp_path, runtime, 'developer_instructions = ""' if runtime == "codex" else '---\n---\n')
+    adapter = {"roles": {"research": "analysis-role"},
+               "workers": {"roleDefinitions": {runtime: {"analysis-role": str(path)}}}}
+    report = doctor.Report()
+    doctor.check_worker_roles(report, "sample", adapter, [], runtime)
+    assert report.failed
+
+
+def test_doctor_respects_explicit_review_route_and_checks_other_declared_paths(tmp_path):
+    path = synthetic_role(tmp_path, "claude")
+    adapter = {"roles": {"review": "auditor"}, "workers": {
+        "roleRouting": {"code-reviewer": {"runtime": "claude"}},
+        "roleDefinitions": {"claude": {"auditor": str(path)}}}}
+    report = doctor.Report()
+    doctor.check_worker_roles(report, "sample", adapter, [], "codex")
+    assert not report.failed
+    adapter["workers"]["roleDefinitions"]["grok"] = {"unused-alternative": str(tmp_path / "missing.md")}
+    report = doctor.Report()
+    doctor.check_worker_roles(report, "sample", adapter, [], "codex")
+    assert report.failed
+    assert any("grok/unused-alternative" in row["text"] for row in report.rows if row["level"] == "FAIL")
+
+
+def test_doctor_checks_hermes_role_contract_hash_without_dispatch(tmp_path):
+    import hashlib
+
+    path = synthetic_role(tmp_path, "codex")
+    adapter = {"workers": {"roleContracts": {"researcher": {
+        "path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "modelPolicy": "definition"}}}}
+    report = doctor.Report()
+    doctor.check_worker_roles(report, "sample", adapter, [str(tmp_path)], "hermes")
+    assert not report.failed
+    path.write_text('developer_instructions = "Changed evidence."', encoding="utf-8")
+    report = doctor.Report()
+    doctor.check_worker_roles(report, "sample", adapter, [str(tmp_path)], "hermes")
+    assert report.failed
+
+
 def test_doctor_creates_and_completes_only_the_shared_config(tmp_path, monkeypatch):
     from chef.infrastructure import user_config
 

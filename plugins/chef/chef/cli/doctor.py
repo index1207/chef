@@ -199,6 +199,64 @@ def check_agent_allow(report, name, adapter, runtime):
         )
 
 
+def check_worker_roles(report, name, adapter, roots, runtime):
+    """Check definition files without authentication, dispatch or model inference."""
+    from chef.workers import backends
+
+    checked = set()
+    try:
+        workers = adapter.get("workers", {})
+        definitions = workers.get("roleDefinitions", {})
+        if not isinstance(definitions, dict):
+            raise ValueError("workers.roleDefinitions must be an object")
+        settings = {**workers, "projectRoles": adapter.get("roles", {})}
+
+        def check(target, role, selected):
+            if target not in backends.RUNTIMES:
+                raise ValueError("worker runtime must be claude, codex or grok")
+            path, _ = backends.definition_path(target, role, selected)
+            config = backends.read_definition(target, path)
+            body = config["instructions"]
+            if not isinstance(body, str) or not body.strip() or "\x00" in body:
+                raise ValueError("worker role instructions must be nonempty text")
+            return path
+
+        # Check the current host's roles, respecting explicit cross-service routes.
+        if runtime in backends.RUNTIMES:
+            for role in backends.ROLES:
+                target = workers.get("roleRouting", {}).get(role, {}).get("runtime", "auto")
+                target = runtime if target == "auto" else target
+                actual = next((settings["projectRoles"][key] for key, logical in backends.ALIASES.items()
+                               if logical == role and key in settings["projectRoles"]), "chef:" + role)
+                checked.add((target, actual.removeprefix("chef:")))
+                try:
+                    path = check(target, role, settings)
+                    report.add("OK", "worker-roles", f"{name}: {target}/{actual}: {path}")
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    report.add("FAIL", "worker-roles", f"{name}: {target}/{actual}: {error}")
+        # Also check declared alternatives, even when they are not today's route.
+        for target, roles in definitions.items():
+            if target not in backends.RUNTIMES or not isinstance(roles, dict):
+                raise ValueError("roleDefinitions must map claude, codex or grok to role paths")
+            for alias in roles:
+                if (target, alias) in checked:
+                    continue
+                try:
+                    path = check(target, "researcher", {**settings, "projectRoles": {"research": alias}})
+                    report.add("OK", "worker-roles", f"{name}: {target}/{alias}: {path}")
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    report.add("FAIL", "worker-roles", f"{name}: {target}/{alias}: {error}")
+        if runtime == "hermes" and workers.get("roleContracts"):
+            from chef.runtimes.hermes import contracts
+
+            for root in expand_roots(roots):
+                if os.path.isdir(root):
+                    contracts.preflight(workers, root, workers["roleContracts"])
+                    report.add("OK", "worker-roles", f"{name}: Hermes role contracts: {root}")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        report.add("FAIL", "worker-roles", f"{name}: {error}")
+
+
 def check_adapter(report, name, adapter_path, roots, runtime):
     if not os.path.isfile(adapter_path):
         report.add("FAIL", "adapter", f"{name}: adapter.json 없음 ({adapter_path})")
@@ -215,6 +273,7 @@ def check_adapter(report, name, adapter_path, roots, runtime):
         report.add("OK", "adapter", f"{name}: {adapter_path}")
     check_role_policy(report, name, adapter_path)
     check_agent_allow(report, name, adapter, runtime)
+    check_worker_roles(report, name, adapter, roots, runtime)
     cases = os.path.join(os.path.dirname(adapter_path), "guard-cases.json")
     if os.path.isfile(cases):
         try:
