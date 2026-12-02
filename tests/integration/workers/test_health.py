@@ -143,3 +143,23 @@ def test_administrative_provider_repair_keeps_previous_session_reload_pending(pr
                        request={"ownerSession": "previous"})["reloadRequired"]
     assert not service.run(project, "codex", adapter=value, repair=True, roles=("researcher",),
                            request={"ownerSession": "new"})["reloadRequired"]
+
+
+def test_old_reservation_is_fenced_by_current_mission_owner_without_rewriting_jobs(project, monkeypatch):
+    path = Path(os.environ["CHEF_WORKERS_HOME"]) / "registry.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"jobs": {"old": {"status": "reserved", "request": {
+        "project": str(project), "mission": "previous", "ownerSession": "previous-owner", "ownerRuntime": "codex"}}}}))
+    state = project / "state"
+    state.mkdir()
+    active = state / "ACTIVE"
+    active.write_text(json.dumps({"id": "current", "session": "current-owner", "runtime": "codex"}))
+    monkeypatch.setattr(service.configuration, "locate", lambda *a: type("Located", (), {"adapter_path": "adapter"})())
+    monkeypatch.setattr(service.configuration, "read_adapter", lambda *a: {"paths": {"stateDir": "state"}})
+    before = path.read_bytes()
+    assert not service.busy(project)
+    assert path.read_bytes() == before
+    active.write_text(json.dumps({"id": "previous", "session": "previous-owner", "runtime": "codex"}))
+    assert service.busy(project)
+    active.write_text("{")
+    assert service.busy(project)

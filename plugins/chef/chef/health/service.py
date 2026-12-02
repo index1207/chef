@@ -133,8 +133,33 @@ def busy(project):
     jobs = value.get("jobs")
     if not isinstance(jobs, dict):
         raise ValueError("invalid worker registry during health maintenance")
-    return any(job.get("status") in ("reserved", "running", "needs-inspection")
-               and same_path(job.get("request", {}).get("project", ""), project) for job in jobs.values())
+    from chef.guards import mission
+
+    owners = {}
+    for job in jobs.values():
+        request = job.get("request", {})
+        if job.get("status") not in ("reserved", "running", "needs-inspection") or not same_path(request.get("project", ""), project):
+            continue
+        runtime = request.get("ownerRuntime")
+        if runtime not in bindings.RUNTIMES or not request.get("mission") or not request.get("ownerSession"):
+            return True  # An incomplete old record cannot prove that its authority ended.
+        if runtime not in owners:
+            try:
+                located = configuration.locate(project, runtime)
+                adapter = configuration.read_adapter(located.adapter_path, runtime)
+                owners[runtime] = mission.read_active(mission.state_dir_of(project, adapter))
+            except (OSError, ValueError, RuntimeError):
+                return True
+        active = owners[runtime]
+        if active.corrupt:
+            return True
+        # Worker hooks fence every tool call against this same ACTIVE identity.
+        # Historical reservations remain collectible records, not live leases.
+        fenced = (active.id != request["mission"] or active.session != request["ownerSession"]
+                  or active.runtime not in ("", runtime))
+        if not fenced:
+            return True
+    return False
 
 
 def invoke_provider(spec, project, runtime, action, context):
