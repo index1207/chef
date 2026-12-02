@@ -12,7 +12,19 @@ from tests.paths import PLUGIN_ROOT
 
 @pytest.fixture(autouse=True)
 def isolated_codex_home(tmp_path, monkeypatch):
+    from chef.infrastructure import user_config
+
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    monkeypatch.setattr(user_config, "path", lambda: tmp_path / "home/.chef/config.json")
+
+
+def registered_workers(runtime):
+    from chef.infrastructure import user_config
+
+    path = user_config.path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"workers": {"runtimes": [runtime],
+        "profiles": {"chosen": {"runtime": runtime}}}}), encoding="utf-8")
 
 
 def make_registry(tmp_path, cases=True, unity=None):
@@ -47,6 +59,7 @@ def synthetic_role(tmp_path, runtime, text=None):
 
 @pytest.mark.parametrize("runtime", ["claude", "codex", "grok"])
 def test_doctor_catches_missing_custom_role_even_when_guards_pass(tmp_path, runtime):
+    registered_workers(runtime)
     adapters, _ = make_registry(tmp_path)
     write_role_policy(adapters, {"roles": {"research": "analysis-role"}})
     report = doctor.Report()
@@ -76,6 +89,7 @@ def test_doctor_checks_effective_local_runtime_role_mapping_without_writing(tmp_
 @pytest.mark.parametrize("runtime", ["claude", "codex", "grok"])
 @pytest.mark.parametrize("problem", ["missing", "relative", "directory", "malformed", "empty"])
 def test_doctor_rejects_unusable_role_paths_and_instructions(tmp_path, runtime, problem):
+    registered_workers(runtime)
     path = synthetic_role(tmp_path, runtime)
     if problem == "missing":
         path.unlink()
@@ -105,8 +119,8 @@ def test_doctor_respects_explicit_review_route_and_checks_other_declared_paths(t
     adapter["workers"]["roleDefinitions"]["grok"] = {"unused-alternative": str(tmp_path / "missing.md")}
     report = doctor.Report()
     doctor.check_worker_roles(report, "sample", adapter, [], "codex")
-    assert report.failed
-    assert any("grok/unused-alternative" in row["text"] for row in report.rows if row["level"] == "FAIL")
+    assert not report.failed
+    assert any("grok/unused-alternative" in row["text"] for row in report.rows if row["level"] == "WARN")
 
 
 def test_doctor_checks_hermes_role_contract_hash_without_dispatch(tmp_path):
@@ -331,6 +345,62 @@ def test_doctor_without_registry_fails(tmp_path, monkeypatch):
     monkeypatch.setenv("HAN_ADAPTERS_DIR", str(tmp_path / "none"))
     report = doctor.run("codex")
     assert levels(report, "registry") == ["FAIL"]
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex", "grok", "hermes"])
+def test_in_tree_project_does_not_require_an_external_registry(tmp_path, monkeypatch, runtime):
+    from chef.guards.adapters import adapter_relatives
+    from chef.guards.contracts import USER_CONFIG_ENV
+
+    for variable in ("HAN_ADAPTERS_DIR", "HAN_REPO", "CLAUDE_PROJECT_DIR", USER_CONFIG_ENV):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
+    monkeypatch.chdir(tmp_path)
+    adapter = tmp_path.joinpath(*adapter_relatives(runtime)[0])
+    adapter.parent.mkdir(parents=True)
+    adapter.write_text(json.dumps({"schema": 1, "project": "Garden", "paths": {"stateDir": "state"}}), encoding="utf-8")
+    report = doctor.Report()
+    doctor.check_registry(report, runtime)
+    assert not report.failed
+    assert any(row["area"] == "adapter" and row["level"] == "OK" for row in report.rows)
+    assert levels(report, "registry") == ["OK"]
+
+
+def test_fresh_installation_needs_no_project_or_external_registry(tmp_path, monkeypatch):
+    monkeypatch.delenv("HAN_ADAPTERS_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    report = doctor.Report()
+    doctor.check_registry(report, "codex")
+    assert not report.failed
+
+
+def test_current_registered_adapter_is_not_checked_twice(tmp_path, monkeypatch):
+    adapters, main = make_registry(tmp_path)
+    monkeypatch.setenv("HAN_ADAPTERS_DIR", str(adapters))
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.chdir(main)
+    report = doctor.Report()
+    doctor.check_registry(report, "codex")
+    assert levels(report, "adapter") == ["OK"]
+
+
+def test_current_adapter_keeps_checks_for_other_registered_roots(tmp_path, monkeypatch):
+    adapters, main = make_registry(tmp_path)
+    other = tmp_path / "other-project"
+    (other / "state").mkdir(parents=True)
+    active = other / "state/ACTIVE"
+    active.write_text(json.dumps({"id": "m1", "session": "s"}), encoding="utf-8")
+    os.utime(active, (1_000_000_000, 1_000_000_000))
+    registry = adapters / "projects.json"
+    entries = json.loads(registry.read_text())
+    entries[0]["roots"].append(str(other))
+    registry.write_text(json.dumps(entries), encoding="utf-8")
+    monkeypatch.setenv("HAN_ADAPTERS_DIR", str(adapters))
+    monkeypatch.chdir(main)
+    report = doctor.Report()
+    doctor.check_registry(report, "codex")
+    assert levels(report, "adapter") == ["OK"]
+    assert any(str(other) in row["text"] for row in report.rows if row["area"] == "active")
 
 
 def test_doctor_grok_runtime_uses_shared_mission_script(tmp_path, monkeypatch, capsys):

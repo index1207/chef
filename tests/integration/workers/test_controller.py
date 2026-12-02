@@ -93,6 +93,26 @@ def test_invalid_model_settings_fail_before_service_probes(project, monkeypatch)
         controller.dispatch(project.request(), store=project.store, launch=lambda *args: None)
 
 
+def test_routing_and_model_selection_use_one_global_snapshot(project, monkeypatch):
+    project.global_config.parent.mkdir(parents=True, exist_ok=True)
+    project.global_config.write_text(json.dumps({"workers": {"mode": "codex",
+        "codexRoles": {"dev-medium": {"model": "snapshot-model", "effort": "high"}}}}))
+    original = controller.policy.resolve
+
+    def change_after_routing(*args, **kwargs):
+        result = original(*args, **kwargs)
+        value = json.loads(project.global_config.read_text())
+        value["workers"]["mode"] = "claude"
+        value["workers"]["codexRoles"]["dev-medium"]["model"] = "later-model"
+        project.global_config.write_text(json.dumps(value))
+        return result
+
+    monkeypatch.setattr(controller.policy, "resolve", change_after_routing)
+    request, _, _ = controller.prepare(project.request())
+    assert request["allowedRuntimes"] == ["codex"]
+    assert request["resolvedRoleSettings"]["codex"]["model"] == "snapshot-model"
+
+
 def test_native_retry_preserves_the_original_model_snapshot(project, monkeypatch):
     monkeypatch.setattr(controller.backends, "auth", lambda *args: "fictional-cli")
     request = {**project.request(owner="codex"), "mode": "codex"}

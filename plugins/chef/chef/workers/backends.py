@@ -66,13 +66,34 @@ def environment(runtime, cwd, settings=None):
     return env
 
 
-def definition_path(runtime, role, settings):
+def project_role(role, settings):
     project_roles = settings.get("projectRoles", {})
+    if not isinstance(project_roles, dict):
+        raise ValueError("project roles must be an object")
     actual = next((project_roles[key] for key, name in ALIASES.items()
-                   if name == role and key in project_roles), "chef:" + role)
+                   if name == role_name(role) and key in project_roles), "chef:" + role_name(role))
+    if not isinstance(actual, str) or not actual.strip():
+        raise ValueError("worker role name must be nonempty text")
+    return actual
+
+
+def native_observation_supported(actual, profile=None):
+    return not profile and actual not in {"chef:" + role for role in ROLES}
+
+
+def definition_path(runtime, role, settings):
+    if runtime not in RUNTIMES:
+        raise ValueError("worker runtime must be claude, codex or grok")
+    actual = project_role(role, settings)
     definition = actual.removeprefix("chef:")
-    custom = settings.get("roleDefinitions", {}).get(runtime, {}).get(definition)
-    if custom:
+    definitions = settings.get("roleDefinitions", {})
+    if not isinstance(definitions, dict) or not isinstance(definitions.get(runtime, {}), dict):
+        raise ValueError("worker role definitions must map runtimes to objects")
+    selected = definitions.get(runtime, {})
+    custom = selected.get(definition)
+    if definition in selected:
+        if not isinstance(custom, str) or not custom:
+            raise ValueError("worker role definition must be an absolute regular file")
         path = Path(custom)
         if not path.is_absolute() or not path.is_file() or path.is_symlink():
             raise ValueError("worker role definition must be an absolute regular file")
@@ -82,7 +103,7 @@ def definition_path(runtime, role, settings):
         path = PLUGIN_ROOT / "codex/agents" / ("chef-" + definition + ".toml")
     else:
         path = PLUGIN_ROOT / ("agents" if runtime == "claude" else "grok/agents") / (definition + ".md")
-    return path, bool(custom)
+    return path, definition in selected
 
 
 def read_definition(runtime, path):
@@ -135,8 +156,7 @@ def native_settings(runtime, role, settings, *, registered=True):
 
 
 def observed_native_settings(runtime, role, settings):
-    actual = next((settings.get("projectRoles", {})[key] for key, name in ALIASES.items()
-                   if name == role_name(role) and key in settings.get("projectRoles", {})), "chef:" + role_name(role))
+    actual = project_role(role, settings)
     observed = settings.get("observedNativeRoles", {}).get(actual)
     # A just-written registration file does not update an already-open session.
     if observed is not None:

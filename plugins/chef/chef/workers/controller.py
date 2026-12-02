@@ -252,7 +252,9 @@ def prepare(value):
         raise ValueError("worker timeout exceeds workers.maxTimeoutSeconds")
     if owner.get("timeboxSeconds", 0) > 0 and timeout > owner["timeboxSeconds"]:
         raise ValueError("worker timeout exceeds the approved unit timebox")
-    resolved = policy.resolve(request, settings, owner_runtime=owner["runtime"], role=request["role"])
+    prepared = role_settings.layers(settings, request)
+    resolved = policy.resolve(request, settings, owner_runtime=owner["runtime"], role=request["role"],
+                              global_workers=prepared[0][1])
     request["mode"] = resolved["mode"]
     request["allowedRuntimes"] = resolved["allowedRuntimes"]
     request["routingPolicy"] = {name: resolved[name] for name in ("runtimes", "roleRouting")}
@@ -279,7 +281,6 @@ def prepare(value):
     if stage not in role_settings.STAGES:
         raise ValueError("stage must be initial, followup or escalated")
     request["stage"] = stage
-    prepared = role_settings.layers(settings, request)
     request["explicitRolePreferences"] = {target: True for target in request["allowedRuntimes"]}
     request["resolvedRoleSettings"] = {}
     for target in request["allowedRuntimes"]:
@@ -359,8 +360,8 @@ def available_candidates(adapter, request, owner):
         if candidate.get("native", candidate["runtime"] == native_runtime):
             if request["actualRole"] not in request["hostRoles"]:
                 candidate.update(available=False, error="native role is not observed in the host role registry")
-            elif (not candidate.get("available") and not candidate.get("profile")
-                  and request["actualRole"] not in {"chef:" + name for name in ROLE_KEYS}):
+            elif (not candidate.get("available") and backends.native_observation_supported(
+                    request["actualRole"], candidate.get("profile"))):
                 selected = request.get("resolvedRoleSettings", {}).get(candidate["runtime"], {})
                 observed = request.get("hostRoleSettings", {}).get(request["actualRole"])
                 if observed is not None and all(observed[key] == selected.get(key) for key in ("model", "effort")):

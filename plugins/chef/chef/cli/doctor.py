@@ -200,59 +200,34 @@ def check_agent_allow(report, name, adapter, runtime):
 
 
 def check_worker_roles(report, name, adapter, roots, runtime):
-    """Check definition files without authentication, dispatch or model inference."""
-    from chef.workers import backends
-
-    checked = set()
+    """Inspect static definitions for effective routes; no authentication or dispatch."""
     try:
-        workers = adapter.get("workers", {})
-        definitions = workers.get("roleDefinitions", {})
-        if not isinstance(definitions, dict):
-            raise ValueError("workers.roleDefinitions must be an object")
-        settings = {**workers, "projectRoles": adapter.get("roles", {})}
+        if runtime in ("claude", "codex", "grok"):
+            from chef.workers import preflight
 
-        def check(target, role, selected):
-            if target not in backends.RUNTIMES:
-                raise ValueError("worker runtime must be claude, codex or grok")
-            path, _ = backends.definition_path(target, role, selected)
-            config = backends.read_definition(target, path)
-            body = config["instructions"]
-            if not isinstance(body, str) or not body.strip() or "\x00" in body:
-                raise ValueError("worker role instructions must be nonempty text")
-            return path
+            report.add("OK", "worker-roles", f"{name}: static definitions only; login, running host and execution not checked")
+            for row in preflight.inspect(adapter, runtime):
+                report.add(row["level"], "worker-roles", f"{name}: {row['text']}")
+        elif runtime == "hermes":
+            from chef.runtimes.hermes import contracts, workers
 
-        # Check the current host's roles, respecting explicit cross-service routes.
-        if runtime in backends.RUNTIMES:
-            for role in backends.ROLES:
-                target = workers.get("roleRouting", {}).get(role, {}).get("runtime", "auto")
-                target = runtime if target == "auto" else target
-                actual = next((settings["projectRoles"][key] for key, logical in backends.ALIASES.items()
-                               if logical == role and key in settings["projectRoles"]), "chef:" + role)
-                checked.add((target, actual.removeprefix("chef:")))
-                try:
-                    path = check(target, role, settings)
-                    report.add("OK", "worker-roles", f"{name}: {target}/{actual}: {path}")
-                except (OSError, ValueError, KeyError, TypeError) as error:
-                    report.add("FAIL", "worker-roles", f"{name}: {target}/{actual}: {error}")
-        # Also check declared alternatives, even when they are not today's route.
-        for target, roles in definitions.items():
-            if target not in backends.RUNTIMES or not isinstance(roles, dict):
-                raise ValueError("roleDefinitions must map claude, codex or grok to role paths")
-            for alias in roles:
-                if (target, alias) in checked:
-                    continue
-                try:
-                    path = check(target, "researcher", {**settings, "projectRoles": {"research": alias}})
-                    report.add("OK", "worker-roles", f"{name}: {target}/{alias}: {path}")
-                except (OSError, ValueError, KeyError, TypeError) as error:
-                    report.add("FAIL", "worker-roles", f"{name}: {target}/{alias}: {error}")
-        if runtime == "hermes" and workers.get("roleContracts"):
-            from chef.runtimes.hermes import contracts
-
-            for root in expand_roots(roots):
-                if os.path.isdir(root):
-                    contracts.preflight(workers, root, workers["roleContracts"])
-                    report.add("OK", "worker-roles", f"{name}: Hermes role contracts: {root}")
+            backend = workers.backend_for(adapter)
+            settings = adapter.get("workers", {})
+            if backend == "hermes":
+                if "roleContracts" in settings and not isinstance(settings["roleContracts"], dict):
+                    raise ValueError("workers.roleContracts must be an object")
+                contracts.ReadSources(settings.get("readOnlySources"))
+            if backend == "hermes" and (settings.get("roleContracts") or settings.get("readOnlySources")):
+                existing = [root for root in expand_roots(roots) if os.path.isdir(root)]
+                if not existing:
+                    raise ValueError("Hermes project contracts need an existing workspace for preflight")
+                for root in existing:
+                    contracts.preflight(settings, root, workers.permitted_roles(adapter, backend))
+                    report.add("OK", "worker-roles", f"{name}: Hermes project contracts: {root}; running host not checked")
+            else:
+                if backend == "codex":
+                    workers.extra_arguments(adapter)
+                report.add("OK", "worker-roles", f"{name}: Hermes {backend}: native project contracts not selected; execution not checked")
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         report.add("FAIL", "worker-roles", f"{name}: {error}")
 
@@ -307,31 +282,50 @@ def check_adapter(report, name, adapter_path, roots, runtime):
 
 
 def check_registry(report, runtime):
-    registry = mission_guard.resolve_registry(runtime)
+    project = (os.environ.get("CLAUDE_PROJECT_DIR") if runtime == "claude" else "") or os.getcwd()
+    located = None
+    try:
+        located = mission_guard.find_adapter({"cwd": project, "han_runtime": runtime})
+    except mission_guard.AdapterNotFound:
+        report.add("OK", "project", "현재 폴더에 선택된 프로젝트 없음 — 프로젝트 준비 상태는 미검사")
+    except (mission_guard.GuardOff, OSError, ValueError) as error:
+        report.add("FAIL", "adapter", f"현재 프로젝트: {error}")
+
+    def check_current():
+        if located is not None:
+            check_adapter(report, "현재 프로젝트", located.adapter_path, [located.project], runtime)
+
+    registry = mission_guard.resolve_registry(runtime, project=project)
     if not registry.path:
-        report.add("FAIL", "registry", f"{mission_guard.REGISTRY_ENV} 미설정(출처 없음)")
+        check_current()
+        report.add("OK", "registry", "외부 레지스트리 미설정 — 선택 기능이며 현재 프로젝트는 공통 탐색 규칙으로 점검")
         return
     if not os.path.isdir(registry.path):
-        report.add("FAIL", "registry", f"폴더 없음: {registry.path} (출처 {registry.source})")
+        check_current()
+        optional = registry.source == "hermesHome"
+        report.add("OK" if optional else "FAIL", "registry",
+                   f"{'선택 기본 레지스트리 미생성' if optional else '폴더 없음'}: {registry.path} (출처 {registry.source})")
         return
     try:
         entries = mission_guard.load_registry(registry.path)
-    except mission_guard.GuardOff as e:
-        report.add("FAIL", "registry", str(e))
+    except mission_guard.GuardOff as error:
+        check_current()
+        report.add("FAIL", "registry", str(error))
         return
-    report.add(
-        "OK" if entries else "WARN",
-        "registry",
-        f"{registry.path} (출처 {registry.source}) 항목 {len(entries)}개",
-    )
+    report.add("OK" if entries else "WARN", "registry",
+               f"{registry.path} (출처 {registry.source}) 항목 {len(entries)}개")
+    current_path = os.path.normcase(os.path.abspath(located.adapter_path)) if located else None
+    current_checked = False
     for entry in entries:
-        check_adapter(
-            report,
-            entry["adapter"],
-            os.path.join(registry.path, entry["adapter"], "adapter.json"),
-            entry["roots"],
-            runtime,
-        )
+        adapter_path = os.path.join(registry.path, entry["adapter"], "adapter.json")
+        roots = list(entry["roots"])
+        if os.path.normcase(os.path.abspath(adapter_path)) == current_path:
+            current_checked = True
+            if located.project not in roots:
+                roots.insert(0, located.project)
+        check_adapter(report, entry["adapter"], adapter_path, roots, runtime)
+    if not current_checked:
+        check_current()
 
 
 def repo_versions():
