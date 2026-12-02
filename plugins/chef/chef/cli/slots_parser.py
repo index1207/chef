@@ -17,6 +17,10 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("status", parents=[common]).add_argument("names", nargs="*")
+    health = sub.add_parser("health", parents=[common])
+    health.add_argument("names", nargs="*")
+    health.add_argument("--all", action="store_true")
+    health.add_argument("--repair", action="store_true")
 
     create = sub.add_parser("create", parents=[common])
     create.add_argument("names", nargs="*")

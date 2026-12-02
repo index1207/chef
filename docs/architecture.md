@@ -25,6 +25,37 @@ Claude·Codex·Grok·Hermes의 등록 형식과 도구 차이는 런타임 경�
 | `tests/` | 개발용 회귀·통합·계약 검사와 가상 데이터 |
 | `tools/` | 저장소 개발·구조 검사 |
 
+## 설정 HealthCheck
+
+`chef/roles/`는 native 등록·워커·진단의 역할과 경로를 해석한다. `roles`, `workers.roleDefinitions`,
+`slots.codexAgentConfigs`의 기존 선언을 공유하며 같은 역할의 경로가 서로 다르면 충돌로 처리한다.
+`chef/health/`는 설정 검사·실행용 역할 파일 생성·선택 provider·지문 캐시·묶음 복구를 담당한다.
+
+`python <plugin-root>/chef_cli.py health --runtime codex --project <workspace>`는 읽기 전용이고
+`--repair`는 선언된 생성물을 복구한다. 슬롯은 `slots health <names...> --repair` 또는
+`slots health --all --repair`로 같은 엔진을 사용한다. 미션 진입·재개·워커 준비에서도 자동 실행한다.
+프로젝트 확장이나 슬롯 설정은 필수가 아니다. doctor는 같은 역할 해석으로 정적 설정을 점검한다.
+로그인·실행 중 host·실제 파견 성공은 별도 검증 대상이다.
+
+모델·effort는 전역 `~/.chef/config.json`의 한 스냅샷에서 가져온다. 원본 역할 본문을 보존한 실행용 파일은
+전역 health 캐시에 내용별 이름으로 저장한다. 기존 작업의 파일은 유지한다. 디스크 파일 생성은 실행 중 host의
+재로드 증거가 아니며, 관측되지 않은 native 설정은 외부 워커 경로를 사용한다.
+
+선택 확장은 어댑터의 `health.providers` 배열에 선언한다. 각 항목은 고유 `id`, 절대 실행 파일로 시작하는 argv
+`command`, 선택 `timeoutSeconds`(1..300, 기본 60)를 갖는다. provider는 stdin JSON의 `schema: 1`,
+`action: inspect|repair`, `project`, `runtime`, `lockContext`를 받고 stdout JSON으로 같은 schema/project와
+`status`를 반환한다. 상태는 `healthy`, `repaired`, `stale`, `conflict`, `busy`, `reload-required`다.
+정상 결과는 입력·출력·설치 메타데이터의 절대 경로 배열 `watch`를 제공한다. 파일 내용과 디렉터리 항목 지문이
+유지되면 결과를 재사용한다. 역할 파일을 바꾼 복구는 `rolesChanged: true`로 알린다. 기존 세션의 reload 필요
+상태는 설정 캐시 적중으로 지우지 않는다.
+
+복구는 canonical 슬롯 잠금(슬롯이 없으면 프로젝트 잠금)을 사용한다. inspect 후 필요한 때만 repair하며,
+같은 프로젝트의 현재 소유권에 속한 예약·실행·확인 대기 워커가 있으면 생성물 변경을 보류한다. 과거 소유권의
+기록은 ACTIVE의 미션·세션·런타임으로 접근이 차단됐는지 확인하며 기록 자체를 바꾸지 않는다. 묶음 저장은 이전 정상 내용과 소유자를
+기록하고 쓰기 전후 입력 변경을 확인한다. 중단된 쓰기는 다음 repair에서 원복한 뒤 재계획한다.
+사용자 JSON override는 선언한 편집 가능 필드에 한해 보존하며 같은 필드의 원본 변경이나 미확인 편집은 충돌이다.
+ACTIVE·승인·작업 소유권을 HealthCheck가 이전하지 않는다.
+
 ## 의존성
 
 - 일반 구현에서는 다른 스킬의 `scripts/`나 런타임 등록 디렉터리를 import하지 않는다.

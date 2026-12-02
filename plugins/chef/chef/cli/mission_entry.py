@@ -485,6 +485,21 @@ def enter_locked(cwd, runtime, mode, session, mission, task, selected):
             raise EntryError("registered resume must preserve the ACTIVE session")
         if selected and previous_active.id:
             check_resume_runtime(previous_state, previous_active, runtime)
+        from chef.health import service as health
+
+        try:
+            checked = health.run(located.project, runtime, adapter=adapter, repair=True,
+                                 request={"ownerSession": session})
+        except (OSError, ValueError, RuntimeError) as error:
+            raise EntryError("project health: " + str(error)) from error
+        if checked["status"] not in ("healthy", "repaired"):
+            return {"schema": 1, "action": "needs-input", "message": "project health requires attention",
+                    "health": health.public(checked)}
+        located, adapter = load_location(located.project, located.adapter_path, runtime)
+        if (mission_guard.state_dir_of(located.project, adapter) != previous_state
+                or mission_guard.read_active(previous_state) != previous_active):
+            raise EntryError("health must preserve mission ownership and state location")
+        previous_adapter = adapter_fingerprint(located)
     request = {
         "schema": 1,
         "event": "beforeMission",

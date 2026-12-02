@@ -769,6 +769,24 @@ def before_run_failure(config, name, launch_mode, session_id):
     failure = first_failure(results)
     if failure:
         return failure.failure_text()
+    if hasattr(config, "adapter"):
+        from chef.health import service as health
+
+        try:
+            try:
+                selected = locate(config.slot_path(name), config.runtime)
+                adapter = read_adapter(selected.adapter_path, config.runtime)
+            except UsageError:
+                adapter = config.adapter
+            checked = health.run(config.slot_path(name), config.runtime, adapter=adapter, repair=True,
+                                 lock_context={"slotLockPath": config.slot_lock_path(name),
+                                               "slotLockOwnerPid": os.getpid(), "slot": name})
+            if checked["status"] not in ("healthy", "repaired", "reload-required"):
+                return "health: " + json.dumps(health.public(checked), ensure_ascii=False)
+            config.health_role_definitions = getattr(config, "health_role_definitions", {})
+            config.health_role_definitions[name] = checked.get("roleDefinitions", {})
+        except (OSError, ValueError, RuntimeError) as error:
+            return "health: " + str(error)
     return ""
 
 
@@ -818,6 +836,7 @@ def cmd_run_resume(config, args, name):
         command = run_command(config, name, RESUME_PROMPT, f"{mission_id} 이어서", session_id)
         if not run_before_run(config, name, "resume", session_id):
             return FAILED
+        command = run_command(config, name, RESUME_PROMPT, f"{mission_id} 이어서", session_id)
         config.check_codex_agent_files(name)
         if args.editor:
             launch_editor(config, name)
@@ -903,6 +922,7 @@ def cmd_run(config, args):
             return FAILED
         if not run_before_run(config, name, "new", ""):
             return FAILED
+        command = run_command(config, name, task)
         config.check_codex_agent_files(name)
         if args.editor:
             launch_editor(config, name)
@@ -1120,6 +1140,28 @@ def cmd_status(config, args):
     return OK
 
 
+def cmd_health(config, args):
+    from chef.health import service as health
+    from chef.workers import role_settings
+
+    if args.all and args.names:
+        raise UsageError("health는 슬롯 이름 또는 --all 중 하나를 지정할 것")
+    names = config.names if args.all else list(dict.fromkeys(config.check_name(name) for name in args.names))
+    if not names:
+        raise UsageError("health <슬롯...> 또는 health --all 을 지정할 것")
+    prepared = role_settings.layers()
+    failed = False
+    for name in names:
+        try:
+            result = health.run(config.slot_path(name), config.runtime, repair=args.repair, prepared=prepared)
+            result = health.public(result)
+        except (OSError, ValueError, RuntimeError) as error:
+            result = {"status": "conflict", "error": str(error)}
+        print(json.dumps({"slot": name, **result}, ensure_ascii=False))
+        failed |= result["status"] not in ("healthy", "repaired")
+    return FAILED if failed else OK
+
+
 def cmd_inject(config, args):
     name = config.check_name(args.name)
     if args.file:
@@ -1156,6 +1198,7 @@ def cmd_inject(config, args):
 
 
 COMMANDS = {
+    "health": cmd_health,
     "status": cmd_status,
     "create": cmd_create,
     "refresh": cmd_refresh,

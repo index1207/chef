@@ -59,6 +59,7 @@ def toml_key(alias):
 class Config:
     def __init__(self, located, adapter, runtime="claude"):
         self.runtime = runtime
+        self.adapter = adapter
         slots = adapter.get("slots")
         if not isinstance(slots, dict) or not slots.get("enabled"):
             raise UsageError("어댑터에 slots 설정이 없거나 enabled 가 아님")
@@ -184,15 +185,19 @@ class Config:
         return arguments
 
     def codex_agent_entries(self, name):
-        entries = []
-        for alias, role in self.codex_agent_configs.items():
-            path = expand(role["configFile"], self.values(name))
-            if not os.path.isabs(path):
-                raise UsageError(
-                    f"slots.codexAgentConfigs.{alias}.configFile 은 확장 후 절대 경로여야 함: {path}"
-                )
-            entries.append((alias, normalize(path), role["description"]))
-        return entries
+        from chef.roles import bindings
+
+        adapter = getattr(self, "adapter", {})
+        adapter = {**adapter, "slots": {**adapter.get("slots", {}), "codexAgentConfigs": self.codex_agent_configs}}
+        try:
+            return bindings.native_entries(adapter, self.values(name).get("slot"), variables=self.values(name))
+        except ValueError as error:
+            detail = str(error)
+            if "absolute path" in detail:
+                detail = "확장 후 절대 경로 필요: " + detail
+            elif "launch context" in detail:
+                detail = "정의 안 된 변수 또는 실행 정보: " + detail
+            raise UsageError("slots.codexAgentConfigs: " + detail) from error
 
     def check_codex_agent_files(self, name):
         if self.runtime == "codex":

@@ -20,8 +20,10 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from chef.cli import doctor
 from chef.workers import role_settings
+from chef.health import cli as health
 role_settings.ensure_global()
 for runtime in ('claude', 'codex', 'grok', 'hermes'):
+    assert health.main(['--runtime', runtime, '--repair', '--json']) == 0
     report = doctor.Report()
     doctor.check_worker_roles(report, 'plain', {}, [], runtime)
     doctor.check_registry(report, runtime)

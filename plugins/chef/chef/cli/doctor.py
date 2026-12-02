@@ -203,11 +203,14 @@ def check_worker_roles(report, name, adapter, roots, runtime):
     """Inspect static definitions for effective routes; no authentication or dispatch."""
     try:
         if runtime in ("claude", "codex", "grok"):
-            from chef.workers import preflight
+            from chef.health import service as health
 
             report.add("OK", "worker-roles", f"{name}: static definitions only; login, running host and execution not checked")
-            for row in preflight.inspect(adapter, runtime):
-                report.add(row["level"], "worker-roles", f"{name}: {row['text']}")
+            existing = [root for root in expand_roots(roots) if os.path.isdir(root)]
+            for root in existing or [os.getcwd()]:
+                checked = health.run(root, runtime, adapter=adapter, materialize=False, providers=False)
+                for row in checked["checks"]:
+                    report.add(row["level"], "worker-roles", f"{name}: {row['text']}")
         elif runtime == "hermes":
             from chef.runtimes.hermes import contracts, workers
 

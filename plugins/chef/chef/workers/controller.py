@@ -198,7 +198,7 @@ def ownership(request, *, brief=False):
     return adapter, owner
 
 
-def prepare(value):
+def prepare(value, *, _health_checked=False):
     if not isinstance(value, dict):
         raise ValueError("worker request must be an object")
     request = dict(value)
@@ -232,6 +232,7 @@ def prepare(value):
     requested_role = request["role"].removeprefix("chef:")
     request["role"] = role_name(request["role"])
     adapter, owner = ownership(request, brief=True) if reuse else ownership(request)
+    request["unitContract"] = owner["unitContract"]
     if reuse:
         brief = owner.pop("brief")
         content = "\n".join(f"{field}: {value}" for field, value in brief.items())
@@ -252,19 +253,6 @@ def prepare(value):
         raise ValueError("worker timeout exceeds workers.maxTimeoutSeconds")
     if owner.get("timeboxSeconds", 0) > 0 and timeout > owner["timeboxSeconds"]:
         raise ValueError("worker timeout exceeds the approved unit timebox")
-    prepared = role_settings.layers(settings, request)
-    resolved = policy.resolve(request, settings, owner_runtime=owner["runtime"], role=request["role"],
-                              global_workers=prepared[0][1])
-    request["mode"] = resolved["mode"]
-    request["allowedRuntimes"] = resolved["allowedRuntimes"]
-    request["routingPolicy"] = {name: resolved[name] for name in ("runtimes", "roleRouting")}
-    request.pop("accountProfiles", None)
-    request.pop("allowedProfiles", None)
-    if "profiles" in resolved:
-        request["accountProfiles"] = resolved["profiles"]
-        request["allowedProfiles"] = resolved["allowedProfiles"]
-        request["routingPolicy"]["allowedProfiles"] = resolved["allowedProfiles"]
-    request["unitContract"] = owner["unitContract"]
     role_key = requested_role if requested_role in ("audit", "research", "implement", "implementSmall", "verify", "review", "reviewSmall") else ROLE_KEYS[request["role"]]
     roles = adapter.get("roles", {})
     default_role = roles.get(role_key, roles.get("review") if role_key == "audit" else None) or "chef:" + request["role"]
@@ -281,11 +269,6 @@ def prepare(value):
     if stage not in role_settings.STAGES:
         raise ValueError("stage must be initial, followup or escalated")
     request["stage"] = stage
-    request["explicitRolePreferences"] = {target: True for target in request["allowedRuntimes"]}
-    request["resolvedRoleSettings"] = {}
-    for target in request["allowedRuntimes"]:
-        request["resolvedRoleSettings"][target] = role_settings.resolve(
-            target, request["role"], stage=stage, prepared=prepared)
     from chef.workers.verification import bind
 
     request["verification"] = bind(request, owner)
@@ -314,6 +297,37 @@ def prepare(value):
             raise ValueError("worker files cannot include mission control state")
         if any(part.casefold() in (".git", ".claude", ".codex", ".grok", ".chef") for part in Path(name).parts):
             raise ValueError("worker files cannot include executable policy or repository metadata")
+    prepared = role_settings.layers(settings, request)
+    from chef.health import service as health
+
+    health_result = health.run(project, owner["runtime"], adapter=adapter, repair=True,
+                               prepared=prepared, roles=(request["role"],), stage=stage, request=request)
+    if health_result["status"] not in ("healthy", "repaired", "reload-required"):
+        raise ValueError("project health requires attention: " + json.dumps(health.public(health_result), ensure_ascii=False))
+    fresh_adapter = health_result.get("_adapter", adapter)
+    if fresh_adapter != adapter:
+        if _health_checked:
+            raise ValueError("adapter changed repeatedly during health repair")
+        return prepare({**value, "unitContract": owner["unitContract"]}, _health_checked=True)
+    request["resolvedRoleDefinitions"] = health_result.get("roleDefinitions", {})
+    request["nativeReloadRequired"] = health_result.get("reloadRequired", False)
+    resolved = policy.resolve(request, settings, owner_runtime=owner["runtime"], role=request["role"],
+                              global_workers=prepared[0][1])
+    request["mode"] = resolved["mode"]
+    request["allowedRuntimes"] = resolved["allowedRuntimes"]
+    request["routingPolicy"] = {name: resolved[name] for name in ("runtimes", "roleRouting")}
+    request.pop("accountProfiles", None)
+    request.pop("allowedProfiles", None)
+    if "profiles" in resolved:
+        request["accountProfiles"] = resolved["profiles"]
+        request["allowedProfiles"] = resolved["allowedProfiles"]
+        request["routingPolicy"]["allowedProfiles"] = resolved["allowedProfiles"]
+    request["unitContract"] = owner["unitContract"]
+    request["explicitRolePreferences"] = {target: True for target in request["allowedRuntimes"]}
+    request["resolvedRoleSettings"] = {}
+    for target in request["allowedRuntimes"]:
+        request["resolvedRoleSettings"][target] = role_settings.resolve(
+            target, request["role"], stage=stage, prepared=prepared)
     request["before"] = input_snapshot(project, request["inputPaths"])
     request["beforeFiles"] = snapshot(project, request["files"])
     request["implementation"] = implementation_digest()
@@ -323,7 +337,7 @@ def prepare(value):
                                      "implementation": request["implementation"]})
     intent = {key: item for key, item in request.items()
               if key not in ("before", "beforeFiles", "inputDigest", "ownerRuntime", "ownerSession", "ownerPid",
-                             "resolvedRoleSettings", "explicitRolePreferences")}
+                             "resolvedRoleSettings", "resolvedRoleDefinitions", "nativeReloadRequired", "explicitRolePreferences")}
     request["submissionIntent"] = digest(intent)
     request["condition"] = digest({"project": project, "condition": request.get("condition", ""),
                                     "adapter": request["adapterDigest"], "implementation": request["implementation"]})
@@ -331,12 +345,16 @@ def prepare(value):
 
 
 def effective_roles(adapter, request):
-    return {**adapter.get("roles", {}), ROLE_KEYS[request["role"]]: request["actualRole"]}
+    return backends.bindings.request_adapter(adapter, request).get("roles", {})
 
 
 def worker_settings(adapter, request):
-    result = {**adapter.get("workers", {}), "projectRoles": effective_roles(adapter, request)}
+    result = backends.bindings.settings({**adapter, "roles": effective_roles(adapter, request)}, request["project"],
+                                        runtimes=request.get("allowedRuntimes", backends.RUNTIMES))
     result["observedNativeRoles"] = request.get("hostRoleSettings", {})
+    if "resolvedRoleDefinitions" in request:
+        result["resolvedRoleDefinitions"] = request["resolvedRoleDefinitions"]
+    result["nativeReloadRequired"] = request.get("nativeReloadRequired", False)
     if "resolvedRoleSettings" in request:
         result["resolvedRoleSettings"] = request["resolvedRoleSettings"]
     return result
