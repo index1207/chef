@@ -46,6 +46,14 @@ def runtime_command(config, name, task, session_task="", resume_session=""):
         if config.codex_project_doc_max_bytes:
             options += ["-c", f"project_doc_max_bytes={config.codex_project_doc_max_bytes}"]
         for alias, path, description in config.codex_agent_entries(name):
+            projections = getattr(config, "health_role_definitions", {}).get(name, {}).get("codex", {})
+            from chef.roles import bindings
+
+            aliases = bindings.settings(getattr(config, "adapter", {}), config.slot_path(name), runtimes=("codex",)).get("projectRoles", {})
+            matches = {value for role, value in projections.items()
+                       if aliases.get(bindings.ROLE_KEYS[role], "chef:" + role) == alias}
+            if len(matches) == 1:
+                path = matches.pop()
             options += ["-c", f"agents.{toml_key(alias)}.config_file={toml_string(path)}"]
             options += ["-c", f"agents.{toml_key(alias)}.description={toml_string(description)}"]
         if resume_session:

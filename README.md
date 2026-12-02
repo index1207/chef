@@ -66,6 +66,10 @@ Claude·Codex·Grok 슬롯은 Windows에서 Windows Terminal, POSIX에서 현재
 별도 창은 `slots.terminal`로 macOS Terminal·GNOME Terminal·Konsole을, GUI 없는 실행은 tmux를 명시합니다.
 Hermes는 macOS·Linux의 로컬 terminal backend에서 `chef_slot`으로 현재 작업 세션을 슬롯에 연결합니다.
 
+`python <plugin-root>/chef_cli.py health --runtime codex --project <폴더> --repair`로 선언된 생성물을 점검·복구합니다.
+슬롯은 `slots health --all --repair`로 일괄 점검합니다. 미션 진입·재개·파견도 같은 검사를 자동 실행하며,
+프로젝트 확장이 없는 일반 설치에서도 동작합니다. [HealthCheck 계약](docs/architecture.md#설정-healthcheck)
+
 ## 문서
 
 - [설치·설정·업데이트](docs/install.md)

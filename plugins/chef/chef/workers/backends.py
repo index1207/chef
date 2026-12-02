@@ -19,11 +19,11 @@ from chef.runtimes.hermes import claude
 from chef.runtimes.hermes.workers import extra_arguments
 from chef.runtimes import accounts
 from chef.workers import context, edits, observations, process, role_settings
+from chef.roles import bindings
 
 RUNTIMES = ("claude", "grok", "codex")
-ALIASES = {"research": "researcher", "implement": "dev-medium", "implementSmall": "dev-small",
-           "verify": "verifier", "review": "code-reviewer", "reviewSmall": "reviewer-small", "audit": "code-reviewer"}
-ROLES = ("researcher", "dev-small", "dev-medium", "verifier", "code-reviewer", "reviewer-small")
+ALIASES = bindings.ALIASES
+ROLES = bindings.ROLES
 
 
 class BeforeWorkFailure(RuntimeError):
@@ -49,8 +49,7 @@ class AccountUnavailable(BeforeWorkFailure):
 
 
 def role_name(role):
-    role = role.removeprefix("chef:")
-    return ALIASES.get(role, role)
+    return bindings.role_name(role)
 
 
 def environment(runtime, cwd, settings=None):
@@ -67,14 +66,7 @@ def environment(runtime, cwd, settings=None):
 
 
 def project_role(role, settings):
-    project_roles = settings.get("projectRoles", {})
-    if not isinstance(project_roles, dict):
-        raise ValueError("project roles must be an object")
-    actual = next((project_roles[key] for key, name in ALIASES.items()
-                   if name == role_name(role) and key in project_roles), "chef:" + role_name(role))
-    if not isinstance(actual, str) or not actual.strip():
-        raise ValueError("worker role name must be nonempty text")
-    return actual
+    return bindings.project_role(role, settings)
 
 
 def native_observation_supported(actual, profile=None):
@@ -85,6 +77,12 @@ def definition_path(runtime, role, settings):
     if runtime not in RUNTIMES:
         raise ValueError("worker runtime must be claude, codex or grok")
     actual = project_role(role, settings)
+    frozen = settings.get("resolvedRoleDefinitions", {}).get(runtime, {}).get(role_name(role))
+    if frozen is not None:
+        path = Path(frozen)
+        if not path.is_absolute() or not path.is_file() or path.is_symlink():
+            raise ValueError("resolved role definition must be an absolute regular file")
+        return path, True
     definition = actual.removeprefix("chef:")
     definitions = settings.get("roleDefinitions", {})
     if not isinstance(definitions, dict) or not isinstance(definitions.get(runtime, {}), dict):
@@ -107,17 +105,23 @@ def definition_path(runtime, role, settings):
 
 
 def read_definition(runtime, path):
+    return parse_definition(runtime, path.read_text(encoding="utf-8"))
+
+
+def parse_definition(runtime, source):
     if runtime == "codex":
-        value = tomllib.loads(path.read_text(encoding="utf-8"))
+        value = tomllib.loads(source)
         config = {"model": value.get("model", ""), "effort": value.get("model_reasoning_effort", ""),
                   "instructions": value["developer_instructions"]}
     else:
-        parts = path.read_text(encoding="utf-8").split("---", 2)
+        parts = source.split("---", 2)
         if len(parts) != 3 or parts[0].strip():
             raise ValueError("invalid worker role frontmatter")
         header = dict(line.split(":", 1) for line in parts[1].splitlines() if ":" in line)
         config = {"model": header.get("model", "").strip(), "effort": header.get("effort", "").strip(),
                   "instructions": parts[2].strip()}
+    if any(not isinstance(value, str) or "\x00" in value for value in config.values()):
+        raise ValueError("role model, effort and instructions must be text")
     return config
 
 
@@ -146,6 +150,7 @@ def role_policy(config):
 
 def native_settings(runtime, role, settings, *, registered=True):
     """Read the native definition without treating a preference as proof of application."""
+    settings = {key: value for key, value in settings.items() if key != "resolvedRoleDefinitions"}
     path, custom = definition_path(runtime, role_name(role), settings)
     if runtime == "codex" and not custom and registered:
         registered = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "agents" / path.name
@@ -161,6 +166,8 @@ def observed_native_settings(runtime, role, settings):
     # A just-written registration file does not update an already-open session.
     if observed is not None:
         return observed
+    if settings.get("nativeReloadRequired"):
+        return {"model": "unobserved", "effort": "unobserved"}
     bundled = native_settings(runtime, role, settings, registered=False)
     registered = native_settings(runtime, role, settings)
     return bundled if registered == bundled else {"model": "unobserved", "effort": "unobserved"}
@@ -229,7 +236,7 @@ def tools_for(role):
 
 
 def candidates(adapter, cwd, role, *, native=None, host_tools=(), allowed_runtimes=RUNTIMES):
-    settings = {**adapter.get("workers", {}), "projectRoles": adapter.get("roles", {})}
+    settings = bindings.settings(adapter, cwd, runtimes=allowed_runtimes)
     result = []
     definitions = settings.get("resolvedProfiles")
     entries = [(None, {"runtime": runtime}) for runtime in RUNTIMES] if definitions is None else list(definitions.items())

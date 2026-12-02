@@ -21,6 +21,7 @@ GROUPS = {
     "slots": "chef.slots.commands",
     "dashboard": "chef.dashboard.server",
     "doctor": "chef.cli.doctor",
+    "health": "chef.health.cli",
     "distill": "chef.cli.distill",
     "worker": "chef.workers.cli",
     "config": "chef.workers.config_cli",
@@ -31,7 +32,7 @@ GROUPS = {
     "queue": "chef.mission.supervisor",
     "recommend": "chef.mission.routing",
 }
-RUNTIME_GROUPS = {"slots", "dashboard", "doctor", "distill", "guard-check"}
+RUNTIME_GROUPS = {"slots", "dashboard", "doctor", "health", "distill", "guard-check"}
 UNSCOPED_STATE_COMMANDS = {
     ("inspect",), ("unit", "template"), ("question", "patch"), ("question", "template"), ("document", "compare"),
 }

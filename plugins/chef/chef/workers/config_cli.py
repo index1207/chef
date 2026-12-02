@@ -52,7 +52,8 @@ def inspect(runtime=None, role=None, *, project=None, stage="initial"):
             result["adapters"][target] = str(located.adapter_path)
         result["roles"][target] = {}
         for selected in ((backends.role_name(role),) if role else role_settings.ROLES):
-            settings = {**adapter.get("workers", {}), "projectRoles": adapter.get("roles", {}), "stage": stage}
+            settings = {**backends.bindings.settings(adapter, located.project if project is not None else None,
+                                                    runtimes=(target,)), "stage": stage}
             config = role_settings.resolve(target, selected, stage=stage)
             result["roles"][target][selected] = {
                 **{key: config[key] for key in ("model", "effort", "sources")},

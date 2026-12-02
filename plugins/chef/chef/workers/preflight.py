@@ -17,26 +17,28 @@ def definition(runtime, role, settings):
     return str(path)
 
 
-def inspect(adapter, owner_runtime):
+def inspect(adapter, owner_runtime, *, project=None, global_workers=None, roles=None, request=None):
     """Report required routes separately from unused definitions in one config snapshot."""
-    global_workers = user_config.read().get("workers", {})
+    if global_workers is None:
+        global_workers = user_config.read().get("workers", {})
+    adapter = backends.bindings.request_adapter(adapter, request)
     workers = adapter.get("workers", {})
     if not isinstance(workers, dict):
         raise ValueError("workers must be an object")
     settings = {**workers, "projectRoles": adapter.get("roles", {})}
-    definitions = workers.get("roleDefinitions", {})
+    definitions = settings.get("roleDefinitions", {})
     if not isinstance(definitions, dict):
         raise ValueError("workers.roleDefinitions must be an object")
     patterns, problem = subagents.allow_patterns(adapter)
     if problem:
         raise ValueError(problem)
     rows, checked, active = [], set(), set()
-    for role in backends.ROLES:
+    for role in backends.ROLES if roles is None else roles:
         actual = backends.project_role(role, settings)
         if patterns is not None and not subagents.allows(patterns, actual):
             rows.append({"level": "OK", "text": actual + ": excluded by agents.allow; definitions not checked"})
             continue
-        resolved = policy.resolve({}, workers, owner_runtime=owner_runtime, role=role, global_workers=global_workers)
+        resolved = policy.resolve(request or {}, workers, owner_runtime=owner_runtime, role=role, global_workers=global_workers)
         if "profiles" in resolved:
             targets = list(dict.fromkeys(resolved["profiles"][name]["runtime"] for name in resolved["allowedProfiles"]))
         else:
@@ -46,7 +48,8 @@ def inspect(adapter, owner_runtime):
         for runtime in targets:
             checked.add((runtime, actual.removeprefix("chef:")))
             try:
-                successes.append(runtime + ": " + definition(runtime, role, settings))
+                selected = backends.bindings.settings(adapter, project, runtimes=(runtime,))
+                successes.append(runtime + ": " + definition(runtime, role, selected))
             except (OSError, ValueError, KeyError, TypeError) as error:
                 failures.append(runtime + ": " + str(error))
         native_unknown = (not successes and owner_runtime in targets and "profiles" not in resolved
@@ -55,6 +58,8 @@ def inspect(adapter, owner_runtime):
             failures.append("native role registration/settings require observation from the running host")
         level = "FAIL" if not successes and not native_unknown else "WARN" if failures else "OK"
         rows.append({"level": level, "text": actual + ": " + "; ".join(successes + failures)})
+    if roles is not None:
+        return rows
     for runtime, roles in definitions.items():
         if runtime not in active:
             rows.append({"level": "OK", "text": runtime + ": not selected by effective routing; definitions not checked"})

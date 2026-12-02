@@ -159,14 +159,14 @@ def merge_entry_identities(entry, identities):
     return entry
 
 
-def record_slot_registry(config, name):
-    """Write the starter-resolved registry into the slot and refresh identity fields."""
+def plan_slot_registry(config, name, *, entries=None, identities=None):
+    """Return binding/registry bytes without publishing either side."""
     from chef.guards import adapters
 
     slot = config.slot_path(name)
     runtime = getattr(config, "runtime", "claude")
     registry = adapters.resolve_registry(runtime, project=slot)
-    identities = project_identities(
+    identities = identities if identities is not None else project_identities(
         slot,
         p4_client=config.client_of(name) if getattr(getattr(config, "vcs", None), "has_workspaces", False) else read_p4_client(slot),
         p4_root=slot,
@@ -182,10 +182,12 @@ def record_slot_registry(config, name):
         "adapter": "",
         "adapterPath": "",
     }
-    if registry.path and os.path.isdir(registry.path):
+    outputs = {}
+    if registry.path and (entries is not None or os.path.isdir(registry.path)):
         registry_file = os.path.join(registry.path, adapters.REGISTRY_FILE)
         try:
-            entries = adapters.load_registry(registry.path) if os.path.isfile(registry_file) else []
+            entries = (json.loads(json.dumps(entries)) if entries is not None else
+                       adapters.load_registry(registry.path) if os.path.isfile(registry_file) else [])
         except adapters.GuardOff:
             entries = []
         entry = associate_entry(entries, slot, name)
@@ -193,12 +195,19 @@ def record_slot_registry(config, name):
             merge_entry_identities(entry, identities)
             payload["adapter"] = entry["adapter"]
             payload["adapterPath"] = os.path.join(registry.path, entry["adapter"], "adapter.json")
-            atomic_write_text(
-                registry_file,
-                json.dumps(entries, ensure_ascii=False, indent=2) + "\n",
-            )
+            outputs[registry_file] = (json.dumps(entries, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     if not payload["registry"]:
         # In-tree adapter projects have no registry to persist. chef_slot then
         # uses the planted adapter or fails loudly with the paths it tried.
-        return ""
-    return write_slot_binding(slot, payload)
+        return {}
+    outputs[binding_path(slot)] = (json.dumps({**payload, "schema": BINDING_SCHEMA}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    return outputs
+
+
+def record_slot_registry(config, name):
+    """Write the starter-resolved registry into the slot and refresh identity fields."""
+    outputs = plan_slot_registry(config, name)
+    for path, data in outputs.items():
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        atomic_write_text(path, data.decode("utf-8"))
+    return binding_path(config.slot_path(name)) if outputs else ""

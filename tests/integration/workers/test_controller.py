@@ -101,6 +101,8 @@ def test_routing_and_model_selection_use_one_global_snapshot(project, monkeypatc
 
     def change_after_routing(*args, **kwargs):
         result = original(*args, **kwargs)
+        if "resolvedRoleDefinitions" not in args[0]:
+            return result
         value = json.loads(project.global_config.read_text())
         value["workers"]["mode"] = "claude"
         value["workers"]["codexRoles"]["dev-medium"]["model"] = "later-model"
