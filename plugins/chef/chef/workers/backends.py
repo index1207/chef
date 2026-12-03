@@ -24,6 +24,12 @@ from chef.roles import bindings
 RUNTIMES = ("claude", "grok", "codex")
 ALIASES = bindings.ALIASES
 ROLES = bindings.ROLES
+PROBE_INSTRUCTIONS = (
+    "This turn only checks the Chef startup guard. It is not assigned role work. "
+    "Do not inspect workspace instructions, skills or files. Call the shell tool once "
+    "with the exact probe command supplied in the prompt, expect the hook to deny it, "
+    "then return READY. Do not retry or perform other tool calls."
+)
 
 
 class BeforeWorkFailure(RuntimeError):
@@ -399,6 +405,8 @@ def rate_limit_evidence(stdout):
 
 
 def command(runtime, executable, role, config, cwd, directory, settings, *, probe=False):
+    if probe:
+        config = {**config, "instructions": PROBE_INSTRUCTIONS}
     if runtime == "claude":
         tools = ["Bash"] if probe else [tool for tool in tools_for(role) if tool not in ("apply_patch", "PowerShell")]
         effective = directory / "settings.json"
@@ -416,6 +424,8 @@ def command(runtime, executable, role, config, cwd, directory, settings, *, prob
         if config["effort"] not in ("", "inherit"):
             argv.extend(("-c", "model_reasoning_effort=" + json.dumps(config["effort"])))
         argv += extra_arguments({"workers": settings})
+        if probe:
+            argv += ["-c", "project_doc_max_bytes=0"]
         if config.get("resume") and not probe:
             argv += ["resume", config["session"]]
         return argv + ["-"]

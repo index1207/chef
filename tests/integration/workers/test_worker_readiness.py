@@ -37,3 +37,16 @@ def test_executed_probe_is_rejected_even_when_a_hook_wrote_its_marker(runtime, e
 def test_model_prose_is_not_tool_execution_evidence():
     assert not backends.probe_executed("codex", json.dumps({"type": "item.completed", "item": {
         "type": "agent_message", "text": "The probe executed successfully", "exit_code": 0}}))
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex", "grok"])
+def test_startup_probe_does_not_run_role_prerequisites_but_work_keeps_them(tmp_path, runtime):
+    instructions = "Before counting apples, read the orchard handbook."
+    config = {"instructions": instructions, "model": "inherit", "effort": "inherit", "session": "fixture"}
+    probe = backends.command(runtime, "cli", "researcher", config, str(tmp_path), tmp_path, {}, probe=True)
+    work = backends.command(runtime, "cli", "researcher", config, str(tmp_path), tmp_path, {})
+    assert instructions not in " ".join(probe) and backends.PROBE_INSTRUCTIONS in " ".join(probe)
+    assert instructions in " ".join(work) and config["instructions"] == instructions
+    if runtime == "codex":
+        assert "project_doc_max_bytes=0" in probe
+        assert "project_doc_max_bytes=0" not in work
