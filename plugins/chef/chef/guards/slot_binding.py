@@ -9,11 +9,14 @@ those environments cannot silently diverge.
 from __future__ import annotations
 
 import json
+import contextlib
+import glob
 import os
 import re
 
 from chef.infrastructure.paths import canonical_path, same_path
 from chef.infrastructure.storage import atomic_write_text
+from chef.infrastructure.locking import FileLock
 
 BINDING_RELATIVE = (".chef", "binding.json")
 BINDING_SCHEMA = 1
@@ -193,6 +196,7 @@ def plan_slot_registry(config, name, *, entries=None, identities=None):
         entry = associate_entry(entries, slot, name)
         if entry is not None:
             merge_entry_identities(entry, identities)
+            validate_registry_claim(entry, entries)
             payload["adapter"] = entry["adapter"]
             payload["adapterPath"] = os.path.join(registry.path, entry["adapter"], "adapter.json")
             outputs[registry_file] = (json.dumps(entries, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
@@ -206,8 +210,112 @@ def plan_slot_registry(config, name, *, entries=None, identities=None):
 
 def record_slot_registry(config, name):
     """Write the starter-resolved registry into the slot and refresh identity fields."""
-    outputs = plan_slot_registry(config, name)
-    for path, data in outputs.items():
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        atomic_write_text(path, data.decode("utf-8"))
+    from chef.guards import adapters
+
+    registry = adapters.resolve_registry(getattr(config, "runtime", "claude"), project=config.slot_path(name))
+    if not registry.path:
+        return ""
+    # Planning must read the latest shared file under the same short boundary
+    # as every extension writer. Never restore its whole bytes from a slot journal.
+    # A missing registry is only a binding hint. Do not create its directory
+    # merely to record that hint; there is no shared metadata to mutate yet.
+    registry_exists = os.path.isdir(registry.path)
+    with registry_lock(registry.path) if registry_exists else contextlib.nullcontext():
+        outputs = plan_slot_registry(config, name)
+        for path, data in outputs.items():
+            if not registry_exists and path != binding_path(config.slot_path(name)):
+                continue
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            atomic_write_text(path, data.decode("utf-8"))
     return binding_path(config.slot_path(name)) if outputs else ""
+
+
+def registry_lock(registry_path, timeout=5):
+    """Canonical, short metadata boundary used by Chef and its extensions."""
+    return FileLock(os.path.join(registry_path, ".chef-registry.lock"), "adapter registry", timeout=timeout)
+
+
+def _registry_entry(entries, name):
+    matches = [item for item in entries if item.get("adapter") == name]
+    if len(matches) > 1:
+        raise ValueError("adapter registry contains duplicate entry identity")
+    return matches[0] if matches else None
+
+
+def read_registry_entry(registry_path, adapter_name):
+    """Observe an atomically published entry without creating maintenance files.
+
+    The value is a snapshot, not a lease. Writers must pass it as ``expected``
+    to update_registry_entry, which rechecks it under the metadata lock.
+    """
+    from chef.guards import adapters
+
+    return _registry_entry(adapters.load_registry(registry_path), adapter_name)
+
+
+def _exclusive_paths(entry):
+    values = list(entry.get("roots") or [])
+    for item in entry.get("identities") or []:
+        if isinstance(item, dict) and item.get("kind") in PATH_KINDS:
+            values.append(item.get("value"))
+    return [value for value in values if isinstance(value, str) and value and not glob.has_magic(value)]
+
+
+def _exclusive_clients(entry):
+    return {item["value"] for item in entry.get("identities") or []
+            if isinstance(item, dict) and item.get("kind") == "p4Client"
+            and isinstance(item.get("value"), str) and item["value"]}
+
+
+def validate_registry_claim(entry, entries):
+    """Reject another adapter's exact workspace claims, preserving broad fallbacks.
+
+    Project IDs describe groups and may be shared. Literal roots and path/client
+    identities identify a workspace, including aliases of the same directory.
+    """
+    from chef.guards.adapters import root_matches
+
+    paths, clients = _exclusive_paths(entry), _exclusive_clients(entry)
+    for other in entries:
+        if other.get("adapter") == entry["adapter"]:
+            continue
+        if any(root_matches(first, second) for first in paths for second in _exclusive_paths(other)):
+            raise ValueError("adapter registry exclusive root belongs to another adapter: " + other["adapter"])
+        if clients.intersection(_exclusive_clients(other)):
+            raise ValueError("adapter registry exclusive client belongs to another adapter: " + other["adapter"])
+
+
+def update_registry_entry(registry_path, entry, *, expected):
+    """CAS one entry while preserving unrelated entries, including on retry.
+
+    ``expected=None`` means the identity must not exist. A previously published
+    desired entry is an idempotent success even after an interrupted caller.
+    Recovery callers persist only this entry intent, never the whole registry.
+    """
+    from chef.guards import adapters
+
+    if (not isinstance(entry, dict) or not isinstance(entry.get("adapter"), str)
+            or not adapters.valid_mission_id(entry["adapter"]) or not isinstance(entry.get("roots"), list)
+            or any(not isinstance(root, str) for root in entry["roots"])):
+        raise ValueError("registry entry requires a valid adapter identity and roots")
+    if expected is not None and (not isinstance(expected, dict) or expected.get("adapter") != entry["adapter"]):
+        raise ValueError("registry expected entry identity differs")
+    # Round-tripping also rejects non-JSON values before taking the lock.
+    entry = json.loads(json.dumps(entry, allow_nan=False))
+    with registry_lock(registry_path):
+        entries = adapters.load_registry(registry_path)
+        current = _registry_entry(entries, entry["adapter"])
+        if current != entry and current != expected:
+            raise ValueError("adapter registry entry changed during publication")
+        # Own-entry CAS cannot detect another writer claiming this workspace.
+        # Revalidate against the latest complete registry inside the same lock.
+        validate_registry_claim(entry, entries)
+        if current == entry:
+            return {"changed": False, "entry": current}
+        if current is None:
+            entries.append(entry)
+        else:
+            entries[entries.index(current)] = entry
+        path = os.path.join(registry_path, adapters.REGISTRY_FILE)
+        atomic_write_text(path, json.dumps(entries, ensure_ascii=False, indent=2) + "\n", durable=True)
+        return {"changed": True, "entry": entry}

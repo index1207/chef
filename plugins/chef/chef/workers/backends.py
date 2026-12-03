@@ -18,7 +18,7 @@ from chef.locations import PLUGIN_ROOT
 from chef.runtimes.hermes import claude
 from chef.runtimes.hermes.workers import extra_arguments
 from chef.runtimes import accounts
-from chef.workers import context, edits, observations, process, role_settings
+from chef.workers import context, edits, observations, process, read_operations, role_settings
 from chef.roles import bindings
 
 RUNTIMES = ("claude", "grok", "codex")
@@ -151,9 +151,10 @@ def role_config(runtime, role, settings=None):
             "\nRead-only execution: use the host's Read/Grep/Glob tools when available. "
             "For shell reads use literal rg, cat, Get-Content, Get-ChildItem, Select-String or git queries. "
             "Perforce queries (info, where, fstat, opened, diff, diff2, describe, print, changes, files, "
-            "have, ignores, filelog, annotate, dirs) are allowed subject to project policy; print -o is forbidden. "
-            "Do not read through python -c, interpreter scripts, shell substitutions, redirection or write pipelines. "
+            "have, ignores, filelog, annotate, dirs) require the registered project read-query provider; print -o is forbidden. "
+            "Do not read through python -c, arbitrary interpreter scripts, shell substitutions, redirection or write pipelines. "
             "If a required operation is denied, report the exact command and reason without retrying a wrapper.")
+    config["instructions"] += read_operations.instructions(settings.get("readOnlyQueries", {}))
     return config
 
 
@@ -266,6 +267,7 @@ def candidates(adapter, cwd, role, *, native=None, host_tools=(), allowed_runtim
         if active is not None:
             item.update(profile=name, priority=active["priority"], binding=active, native=use_native)
         try:
+            read_contract = read_operations.bind(settings, cwd)
             config = role_config(runtime, role, settings)
             registered = observed_native_settings(runtime, role, settings) if use_native else None
             if use_native and any(config[key] != registered[key] for key in ("model", "effort")):
@@ -290,6 +292,8 @@ def candidates(adapter, cwd, role, *, native=None, host_tools=(), allowed_runtim
                         item["tools"].append("Delete")
                     item["capabilities"] = list(item["tools"])
             item.update(available=True, model=config["model"], effort=config["effort"])
+            item["capabilities"].extend(read_operations.capabilities(
+                item["tools"], read_contract["queries"], structured=not use_native))
             item["sources"] = config["sources"]
             item["policy"] = role_policy(config)
             if active is not None:
@@ -430,7 +434,7 @@ def command(runtime, executable, role, config, cwd, directory, settings, *, prob
             argv += ["resume", config["session"]]
         return argv + ["-"]
     prompt = directory / "prompt.txt"
-    tools = ["Bash"] if probe else ["Read", "Grep", "Glob", *( ["Bash"] if role in context.READ_ONLY else [])]
+    tools = ["Bash"] if probe else ["Read", "Grep", "Glob"]
     argv = [executable, "--cwd", cwd, "--prompt-file", str(prompt), "--rules", config["instructions"],
             "--output-format", "streaming-json", "--no-subagents", "--no-memory", "--permission-mode", "dontAsk",
             "--tools", ",".join(tools),
@@ -443,9 +447,7 @@ def command(runtime, executable, role, config, cwd, directory, settings, *, prob
     if probe:
         argv.extend(("--deny", "Bash"))
     if not probe:
-        denied = "PowerShell,Write,Edit,MultiEdit,NotebookEdit,apply_patch,spawn_subagent"
-        if role not in context.READ_ONLY:
-            denied = "Bash," + denied
+        denied = "Bash,PowerShell,Write,Edit,MultiEdit,NotebookEdit,apply_patch,spawn_subagent"
         argv.extend(("--disallowed-tools", denied))
         if role in ("dev-small", "dev-medium"):
             argv.extend(("--json-schema", json.dumps(edits.SCHEMA)))
@@ -486,6 +488,14 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
             "phase": "probe", "ready": str(directory / "ready"), "guardReady": str(directory / "guard-ready"),
             "guard": settings.get("guardCommand"), "contextPath": str(context_path),
             "cancelPath": str(owner.get("cancelPath") or durable_directory / "cancel.json")}
+    data["readOperations"] = read_operations.bind(settings, cwd)
+    if role == "verifier" and owner.get("verification"):
+        from chef.workers.verification import invocation
+
+        prompt += ("\nExecute the registered verification using exactly this argv: "
+                   + json.dumps(invocation(data, python=data["readOperations"]["entrypoint"]["python"]), ensure_ascii=True)
+                   + ". The verification executor closes stdin; do not add shell input/output redirection, "
+                     "pipes, command chains or additional options. Return its receipt and observed result.")
     context_path.write_text(json.dumps(data), encoding="utf-8")
     context_path.chmod(0o600)
     env = python_environment({**environment(runtime, cwd, settings), context.ENV: str(context_path)},

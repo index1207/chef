@@ -105,11 +105,38 @@ def worker_denial(payload):
     if tool.endswith("spawn_agent"):
         return "Codex 역할 워커는 하위 에이전트를 만들지 않음"
     command = str(inputs.get("command") or "") if isinstance(inputs, dict) else ""
-    from chef.guards.commands import control_invocation
-    from chef.workers.verification import control_read
+    from chef.guards.commands import control_invocation, single_control_invocation
+    from chef.workers.verification import control_read_denial
 
-    if any(not control_read(script, arguments) for script, arguments in control_invocation(command, tool)):
-        return "Codex 역할 워커는 미션 소유권·상태를 변경하지 않음"
+    controls = control_invocation(command, tool)
+    if controls:
+        from chef.workers.read_operations import read_base
+
+        try:
+            invocation = single_control_invocation(command, tool)
+            if len(controls) != 1 or invocation is None:
+                raise ValueError("Hermes worker queries require one literal Chef invocation")
+            operations = data.get("readOperations", {})
+            if not isinstance(operations, dict):
+                raise ValueError("Hermes worker read operations must be a bound object")
+            references = data.get("readOnlySources", operations.get("sources", {}))
+            if not isinstance(references, dict):
+                raise ValueError("Hermes worker read-only sources must be a bound path/hash object")
+            if "sources" in operations and operations["sources"] != references:
+                raise ValueError("Hermes worker read-only source bindings conflict")
+            scoped = {"cwd": data["cwd"], "owner": {"runtime": "hermes", "session": data["session"],
+                      "mission": data["mission"], "state": data["state"]},
+                      "readOperations": {"sources": references}}
+            cwd = read_base(payload, scoped)
+            if not same_path(cwd, data["cwd"]) and not inside_real_root(data["cwd"], cwd):
+                raise ValueError("Hermes worker query working directory escaped its workspace")
+            read_problem = control_read_denial(*invocation, scoped, cwd=cwd)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            return "Hermes worker control query: " + str(error)
+        if read_problem is None:
+            return "Codex 역할 워커는 미션 소유권·상태를 변경하지 않음"
+        if read_problem:
+            return read_problem
     if data.get("external"):
         from chef.runtimes.hermes.external_slots import from_context
 
@@ -214,6 +241,8 @@ def status(adapter, research=None, native=None, cwd=None):
     roles = ["chef:" + role for role in permitted_roles(adapter, backend)]
     result = {"backend": backend, "roles": roles, "available": False}
     try:
+        if adapter.get("taskContracts") and (backend != "hermes" or native is None):
+            raise ValueError("task contracts require the Hermes native worker backend; selected backend does not support bound native role settings")
         if not roles:
             raise ValueError("agents.allow permits no roles for this worker backend")
         worker_guard(adapter)
@@ -225,7 +254,13 @@ def status(adapter, research=None, native=None, cwd=None):
             if cwd is not None:
                 from chef.runtimes.hermes.contracts import preflight
 
-                preflight(adapter.get("workers", {}), cwd, permitted_roles(adapter, backend))
+                if adapter.get("taskContracts"):
+                    from chef.runtimes.hermes.contracts import ReadSources
+
+                    ReadSources(adapter.get("workers", {}).get("readOnlySources")).validate()
+                    result.update(taskScoped=True, taskKinds=sorted(adapter["taskContracts"]))
+                else:
+                    preflight(adapter.get("workers", {}), cwd, permitted_roles(adapter, backend))
             elif adapter.get("workers", {}).get("readOnlySources") or adapter.get("workers", {}).get("roleContracts"):
                 raise ValueError("project role/source preflight requires the workspace directory")
             if native is None:
@@ -355,8 +390,8 @@ def run_codex(command, prompt, env, timeout):
 
 def delegate(args, *, session_id, task_id="", cwd, external=None, research=None, native=None):
     """Called only by the native Hermes tool with trusted session context."""
-    if not isinstance(args, dict) or set(args) - {"role", "prompt", "timeout"}:
-        raise ValueError("chef_delegate requires role, prompt and optional timeout")
+    if not isinstance(args, dict) or set(args) - {"role", "prompt", "timeout", "unit", "files", "taskKind"}:
+        raise ValueError("chef_delegate requires role, prompt and optional timeout/unit/files/taskKind")
     role = str(args.get("role") or "").removeprefix("chef:")
     prompt = args.get("prompt")
     timeout = args.get("timeout", 600)
@@ -375,7 +410,16 @@ def delegate(args, *, session_id, task_id="", cwd, external=None, research=None,
     folder = Path(state) / active.id
     if folder.is_symlink() or not (folder / "mission.md").is_file():
         raise ValueError("initialize the owned mission with mission_state.py init before delegating")
+    from chef.runtimes.hermes.contracts import task_assignment, native_requirements, preflight
+
+    assignment_snapshot = protected_state(state, active.id) if adapter.get("taskContracts") else None
+    assignment = task_assignment(adapter, args, cwd, folder)
     backend = backend_for(adapter)
+    if assignment is not None:
+        if backend != "hermes" or native is None:
+            raise ValueError("task contracts require the Hermes native worker backend; selected backend does not support bound native role settings")
+        native_requirements(assignment["request"])
+        preflight(assignment["settings"], cwd, [role])
     if role not in permitted_roles(adapter, backend):
         raise ValueError("role is not permitted by agents.allow")
     checker = worker_guard(adapter)
@@ -389,12 +433,16 @@ def delegate(args, *, session_id, task_id="", cwd, external=None, research=None,
     with FileLock(str(home / ("worker-" + workspace_key + ".lock")), "Hermes role worker"):
         if guard.read_active(state) != active:
             raise ValueError("Hermes mission ownership changed before worker admission")
+        if assignment is not None:
+            if read_adapter(located.adapter_path, "hermes") != adapter or protected_state(state, active.id) != assignment_snapshot:
+                raise ValueError("Hermes task contract or mission brief changed before worker admission")
+            assignment["settings"]["missionSnapshot"] = assignment_snapshot
         from chef.runtimes.hermes import external_slots
 
         slot = external_slots.from_context(external) if external is not None else None
         if slot is not None:
             slot.check(active.session, active.id)
-        protected = protected_state(state, active.id)
+        protected = assignment_snapshot if assignment is not None else protected_state(state, active.id)
         try:
             if backend == "hermes":
                 if native is not None:
@@ -402,7 +450,8 @@ def delegate(args, *, session_id, task_id="", cwd, external=None, research=None,
                     if not isinstance(settings, dict):
                         raise ValueError("workers.hermesRoles must be an object")
                     config = settings.get(role, settings.get("chef:" + role))
-                    result = native.run(role, prompt, timeout, cwd, state, active, checker, slot, config=config)
+                    options = {"settings": assignment["settings"]} if assignment is not None else {}
+                    result = native.run(role, prompt, timeout, cwd, state, active, checker, slot, config=config, **options)
                 elif research is not None and role == "researcher":
                     result = research.run(prompt, timeout, cwd, state, active, checker, slot)
                 else:
@@ -416,6 +465,7 @@ def delegate(args, *, session_id, task_id="", cwd, external=None, research=None,
                 result = claude.run(role, prompt, timeout, cwd, state, active, checker,
                                     settings=adapter.get("workers", {}).get("claudeRoles", {}),
                                     settings_path=adapter.get("workers", {}).get("claudeSettings"),
+                                    read_only_sources=adapter.get("workers", {}).get("readOnlySources", {}),
                                     external=external, gateway_home=gateway_home, home=home)
             else:
                 from chef.runtimes.hermes.attachment import Attachment
@@ -433,6 +483,9 @@ def delegate(args, *, session_id, task_id="", cwd, external=None, research=None,
 
 
 def _delegate_codex(adapter, role, prompt, timeout, cwd, state, active, checker, external, gateway_home, home):
+    from chef.workers.read_operations import sources
+
+    references = sources(adapter.get("workers", {}).get("readOnlySources", {}))
     extra = extra_arguments(adapter)
     executable = codex_executable()
     with tempfile.TemporaryDirectory(prefix="call-", dir=home) as directory:
@@ -441,6 +494,7 @@ def _delegate_codex(adapter, role, prompt, timeout, cwd, state, active, checker,
         data = {"schema": 1, "pid": os.getpid(), "session": active.session, "role": role,
                 "cwd": os.path.realpath(cwd), "state": state, "mission": active.id, "ready": str(ready),
                 "guard_ready": str(guard_ready), "guard": checker,
+                "readOnlySources": references,
                 "digest": implementation_digest()}
         if external is not None:
             data["external"] = external

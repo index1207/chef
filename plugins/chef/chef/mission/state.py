@@ -1049,6 +1049,51 @@ def cmd_inspect(ctx, args):
     return [json.dumps(summary, ensure_ascii=False)]
 
 
+def readonly_handler(args):
+    """Classify operations which do not need the general mission write lock.
+
+    This is not a worker permission: review-scope writes a generated diff while
+    using its own execution protocol.
+    """
+    return args.handler in (
+        cmd_status, cmd_context, cmd_ledger_audit, cmd_transcripts, cmd_unit_list,
+        cmd_review_scope, cmd_review_open, cmd_document_list, cmd_document_check,
+        cmd_plan_template, cmd_plan_show, cmd_plan_presets, cmd_active,
+        cmd_question_preview, cmd_question_reply_template, cmd_question_show,
+        cmd_question_check, cmd_question_preflight, cmd_preflight, cmd_schema,
+        cmd_brief, cmd_handoff, cmd_reference_show, cmd_reference_check,
+    ) or (args.handler == cmd_unit_add and getattr(args, "dry_run", False))
+
+
+def worker_read_handler(args):
+    """Explicit worker queries, independent from the execution lock policy."""
+    return args.handler in (
+        cmd_status, cmd_context, cmd_ledger_audit, cmd_transcripts, cmd_unit_list,
+        cmd_review_open, cmd_document_list, cmd_document_check, cmd_plan_template,
+        cmd_plan_show, cmd_plan_presets, cmd_question_preview,
+        cmd_question_reply_template, cmd_question_show, cmd_question_check,
+        cmd_question_preflight, cmd_schema, cmd_brief, cmd_handoff,
+        cmd_reference_show, cmd_reference_check,
+    )
+
+
+def readonly_request(arguments, *, unified=False):
+    """Parse a worker query without executing it or resolving project state."""
+    if (not isinstance(arguments, (list, tuple)) or not arguments
+            or any(not isinstance(value, str) for value in arguments)
+            or any(value in ("-h", "--help") for value in arguments)):
+        return None
+    try:
+        args = build_parser(prog="chef" if unified else "mission_state.py", unified=unified).parse_args(arguments)
+        return args if worker_read_handler(args) else None
+    except (StateError, SystemExit, ValueError, TypeError):
+        return None
+
+
+def readonly_arguments(arguments, *, unified=False):
+    return readonly_request(arguments, unified=unified) is not None
+
+
 def main(argv=None, runtime="claude", *, unified=False):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -1095,33 +1140,7 @@ def main(argv=None, runtime="claude", *, unified=False):
             mission_id = active.id
         if not standalone and not mission_guard.valid_mission_id(mission_id):
             raise StateError(f"미션 id 형식 오류: {mission_id}")
-        readonly = args.handler in (
-            cmd_status,
-            cmd_context,
-            cmd_ledger_audit,
-            cmd_transcripts,
-            cmd_unit_list,
-            cmd_review_scope,
-            cmd_review_open,
-            cmd_document_list,
-            cmd_document_check,
-            cmd_plan_template,
-            cmd_plan_show,
-            cmd_plan_presets,
-            cmd_active,
-            cmd_question_preview,
-            cmd_question_reply_template,
-            cmd_question_show,
-            cmd_question_check,
-            cmd_question_preflight,
-            cmd_preflight,
-            cmd_schema,
-            cmd_brief,
-            cmd_handoff,
-            cmd_reference_show,
-            cmd_reference_check,
-        )
-        readonly = readonly or (args.handler == cmd_unit_add and getattr(args, "dry_run", False))
+        readonly = readonly_handler(args)
         lock_name = mission_id
         if args.handler == cmd_verify:
             if not UNIT_ID.fullmatch(args.id):

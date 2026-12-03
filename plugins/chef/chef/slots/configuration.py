@@ -270,8 +270,8 @@ class Config:
                 step_id = str(raw.get("id") or "")
             if not step_id:
                 raise UsageError(f"slots.{source}[{index}] 에 id 가 필요함")
-            if ("run" in raw) == ("argv" in raw):
-                raise UsageError(f"slots.{source}[{index}] 에 run 문자열 또는 argv 배열 중 하나만 필요함")
+            if sum(key in raw for key in ("run", "argv", "extension")) != 1:
+                raise UsageError(f"slots.{source}[{index}] 에 run 문자열 또는 argv 배열 또는 extension 선언 중 하나만 필요함")
             if "run" in raw and (not isinstance(raw["run"], str) or not raw["run"]):
                 raise UsageError(f"slots.{source}[{index}] 의 run 은 비어 있지 않은 문자열이어야 함")
             if "argv" in raw:
@@ -283,6 +283,16 @@ class Config:
                     or not argv[0]
                 ):
                     raise UsageError(f"slots.{source}[{index}] 의 argv 는 실행 파일로 시작하는 NUL 없는 문자열 배열이어야 함")
+            if "extension" in raw:
+                declaration = raw["extension"]
+                if (not isinstance(declaration, dict)
+                        or set(declaration) - {"entrypoint", "arguments", "python"}
+                        or not isinstance(declaration.get("entrypoint"), str) or not declaration["entrypoint"]
+                        or not isinstance(declaration.get("arguments", []), list)
+                        or any(not isinstance(item, str) or "\x00" in item for item in declaration.get("arguments", []))
+                        or ("python" in declaration and (not isinstance(declaration["python"], str) or not declaration["python"]))
+                        or any("\x00" in declaration[key] for key in ("entrypoint", "python") if key in declaration)):
+                    raise UsageError(f"slots.{source}[{index}] 의 extension 선언이 잘못됨")
             if not isinstance(raw.get("cwd") or "", str):
                 raise UsageError(f"slots.{source}[{index}] ({step_id}) 의 cwd 가 문자열이 아님")
             try:
@@ -316,7 +326,13 @@ class Config:
                 step_id = f"{namespace}.{step_id}"
             values = self.values(name, step_id, namespace)
             values.update(extra_values)
-            templates = raw["argv"] if "argv" in raw else [raw["run"]]
+            if "extension" in raw:
+                declaration = raw["extension"]
+                templates = [declaration["entrypoint"], *declaration.get("arguments", [])]
+                if "python" in declaration:
+                    templates.append(declaration["python"])
+            else:
+                templates = raw["argv"] if "argv" in raw else [raw["run"]]
             if any("{baseline}" in template for template in [*templates, raw.get("cwd") or ""]):
                 if not self.baseline:
                     self.baseline = self.vcs.baseline()
@@ -326,11 +342,20 @@ class Config:
                 cwd = expand(raw["cwd"], values)
             if cwd:
                 cwd = normalize(cwd)
-            command = (
-                [expand(argument, values) for argument in raw["argv"]]
-                if "argv" in raw
-                else expand(raw["run"], values)
-            )
+            if "extension" in raw:
+                from chef.infrastructure import extension_host
+
+                expanded = {"entrypoint": expand(declaration["entrypoint"], values),
+                            "arguments": [expand(item, values) for item in declaration.get("arguments", [])]}
+                if "python" in declaration:
+                    expanded["python"] = expand(declaration["python"], values)
+                try:
+                    command = extension_host.resolve({**raw, "extension": expanded}, legacy_key="run")
+                except (OSError, ValueError) as error:
+                    raise UsageError(f"slots.{namespace or 'prepare'} ({step_id}) 의 extension 선언 오류: {error}") from error
+            else:
+                command = ([expand(argument, values) for argument in raw["argv"]]
+                           if "argv" in raw else expand(raw["run"], values))
             if isinstance(command, list) and (
                 not command[0] or any("\x00" in argument for argument in command)
             ):

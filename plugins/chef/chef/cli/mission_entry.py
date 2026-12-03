@@ -10,6 +10,7 @@ import time
 import uuid
 
 from chef.guards import mission as mission_guard
+from chef.infrastructure import extension_host
 from chef.locations import PLUGIN_ROOT
 
 CONFIG_FILE = "mission-entry.json"
@@ -123,11 +124,14 @@ def read_registration(cwd, directory):
         or not all(isinstance(root, str) and os.path.isabs(root) for root in allowed_roots)
     ):
         raise EntryError("allowedRoots must be absolute paths or path-part globs")
-    command = event.get("command")
+    try:
+        command = extension_host.resolve(event)
+    except (OSError, ValueError) as exc:
+        raise EntryError(f"invalid mission entry extension: {exc}") from exc
     if (
         not isinstance(command, list)
         or not command
-        or not all(isinstance(arg, str) and arg for arg in command)
+        or not all(isinstance(arg, str) and (arg or "extension" in event) for arg in command)
     ):
         raise EntryError("mission entry command must be a nonempty argv array")
     executable = absolute_path(command[0], "command[0]")
@@ -143,7 +147,14 @@ def read_registration(cwd, directory):
     for index, value in enumerate(watched):
         source = absolute_path(value, f"watchFiles[{index}]")
         files[path_key(source)] = digest_file(source)
-    for arg in command[1:]:
+    command_inputs = command[1:]
+    host_inputs = []
+    if "extension" in event:
+        declaration = extension_host.validate_declaration(event["extension"])
+        command_inputs = [declaration["entrypoint"], *declaration["arguments"]]
+        host_inputs = [extension_host.PLUGIN_ROOT / "extension_host.py",
+                       extension_host.PLUGIN_ROOT / "chef/infrastructure/extension_host.py"]
+    for arg in command_inputs:
         if not os.path.isabs(arg) and os.path.isfile(os.path.join(cwd, arg)):
             raise EntryError(f"command input files must use absolute paths: {arg}")
         if os.path.isabs(arg) and os.path.isfile(arg):
@@ -152,6 +163,9 @@ def read_registration(cwd, directory):
                 raise EntryError(f"external event command input must be outside the installed plugin: {arg}")
             if path_key(source) not in files:
                 raise EntryError(f"command input file must appear in watchFiles: {arg}")
+    for index, value in enumerate(host_inputs):
+        source = absolute_path(str(value), f"extension host input[{index}]")
+        files[path_key(source)] = digest_file(source)
     executable_stat = os.stat(executable)
     return {
         "path": os.path.realpath(path),
@@ -247,7 +261,7 @@ def execute_event(selected, request):
     event = selected["event"]
     try:
         done = subprocess.run(
-            event["command"],
+            extension_host.resolve(event),
             input=json.dumps(request, ensure_ascii=True),
             capture_output=True,
             text=True,
@@ -258,7 +272,7 @@ def execute_event(selected, request):
         )
     except subprocess.TimeoutExpired as exc:
         raise EntryError("mission entry event timed out") from exc
-    except (OSError, UnicodeError) as exc:
+    except (OSError, UnicodeError, ValueError) as exc:
         raise EntryError(f"mission entry event could not run: {exc}") from exc
     if done.returncode:
         raise EntryError(

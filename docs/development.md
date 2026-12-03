@@ -18,13 +18,17 @@
 | 가드·훅 구현 | `plugins/chef/chef/guards/`, `chef/runtimes/` |
 | 미션·검증·실행 관리 구현 | `plugins/chef/chef/mission/`, `chef/verification/` |
 | 슬롯·읽기 전용 대시보드 | `plugins/chef/chef/slots/`, `chef/dashboard/` |
+| 잠금·확장 실행·프로세스 관리·불변 배포 snapshot | `plugins/chef/chef/infrastructure/` |
+| 공통 라우팅·읽기·admission·worker 실행 | `plugins/chef/chef/workers/` |
 | 개발용 테스트·가상 데이터 | `tests/` |
 | 개발·구조 검사 도구 | `tools/` |
 
 공통 계약은 공유 절차에서 관리하고 런타임 진입점은 도구·역할·경로 차이만 둡니다.
 실제 모델·effort는 `~/.chef/config.json` 한 파일에서 읽고 `chef config show`로 확인합니다. 최초 생성용 `plugins/chef/templates/user-config.json`은 이미 생성된 전역 파일의 실행 기본값으로 사용하지 않습니다. native 등록 기준 헤더는 초기 템플릿에서 생성합니다.
+worker CLI는 누락된 전역 config를 초기화하지 않습니다. 부모 실행 경로와 `chef doctor`가 기존 생성·보완 절차의 소유자입니다.
 구조를 바꿀 때는 [개발 구조와 호환성 계약](architecture.md)을 따릅니다.
 기존 `scripts/`와 훅 경로는 호환 진입점이며 기능 구현을 추가하지 않습니다.
+프로젝트 확장은 입력·필수 capability·추가 조회를 선언하고 Chef의 공통 실행 API를 씁니다. 슬롯 잠금·worker admission·공유 registry 갱신·복구·native 프로세스 관리를 확장에 중복 구현하지 않습니다.
 
 ## 여러 가드의 1회 승인 공유
 
@@ -76,6 +80,7 @@ python -m pytest -q -p no:cacheprovider
 Codex 전용 검사는 `tests/integration/codex`, Grok 전용 검사는 `tests/integration/grok`에 있습니다.
 Hermes 연결·현재 세션·역할 워커 검사는 `tests/integration/hermes`에 있습니다.
 전용 검사만 실행한 결과를 전체 런타임 검증으로 보고하지 않습니다.
+`tools/check_architecture.py`는 구조·진입점 외에 Claude·Codex·Grok·Hermes와 marketplace 버전의 일치도 확인합니다.
 
 어댑터의 가드 규칙을 고쳤으면 해당 어댑터도 확인합니다.
 

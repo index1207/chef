@@ -26,6 +26,7 @@ GROUPS = {
     "distill": "chef.cli.distill",
     "worker": "chef.workers.cli",
     "config": "chef.workers.config_cli",
+    "query": "chef.workers.read_operations",
     "guard-check": "chef.cli.check_guard",
     "grok-state": "chef.runtimes.grok.state",
     "usage": "chef.mission.usage",
@@ -52,16 +53,20 @@ def require_runtime(parser, argv):
         parser.error("specify the current host with --runtime; use context to inspect its workspace")
 
 
+def context_parser():
+    result = argparse.ArgumentParser(prog="chef context", allow_abbrev=False)
+    result.add_argument("--runtime", choices=RUNTIMES, required=True)
+    result.add_argument("--project")
+    result.add_argument("--session", help="compare this session to the recorded ACTIVE owner")
+    result.add_argument("--json", action="store_true", help="JSON output (default)")
+    return result
+
+
 def context(argv):
     from chef.guards import mission as guard
     from chef.infrastructure import configuration, errors
 
-    parser = argparse.ArgumentParser(prog="chef context", allow_abbrev=False)
-    parser.add_argument("--runtime", choices=RUNTIMES, required=True)
-    parser.add_argument("--project")
-    parser.add_argument("--session", help="compare this session to the recorded ACTIVE owner")
-    parser.add_argument("--json", action="store_true", help="JSON output (default)")
-    args = parser.parse_args(argv)
+    args = context_parser().parse_args(argv)
     result = {"schema": 1, "bundle": str(PLUGIN_ROOT), "entrypoint": str(SCRIPT),
               "runtime": args.runtime, "cwd": os.getcwd()}
     try:
@@ -98,11 +103,23 @@ def main(argv=None):
     parsed = parser.parse_args(argv)
     command, args = parsed.command, parsed.args
     if command != "doctor" and not any(value in ("--help", "-h") for value in args):
-        from chef.workers.role_settings import ensure_global
+        from chef.infrastructure import user_config
+        from chef.workers import role_settings
 
         try:
-            ensure_global()
+            if os.environ.get("CHEF_WORKER_CONTEXT"):
+                value, before = user_config.snapshot(user_config.path())
+                if (before is None or type(value.get("configVersion")) is not int
+                        or value["configVersion"] != user_config.CONFIG_VERSION):
+                    raise ValueError("the parent must initialize the global Chef configuration")
+                role_settings.validate_config(value, complete=True)
+            else:
+                role_settings.ensure_global()
         except (OSError, ValueError, RuntimeError) as error:
+            if os.environ.get("CHEF_WORKER_CONTEXT"):
+                print(json.dumps({"errorCode": "parent-initialization-required",
+                                  "error": str(error) + "; initialize or repair Chef in the parent session"}, ensure_ascii=True))
+                return 1
             # Existing-job collection and mission inspection must remain usable.
             # Model dispatch itself validates the global file in role_settings.
             print(f"Chef global config: {error}; run chef doctor", file=sys.stderr)

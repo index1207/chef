@@ -13,6 +13,8 @@ from chef.workers import controller
 from chef.workers.store import Store
 from chef.infrastructure.storage import atomic_write_json
 
+REQUEST_PREFLIGHT_API_VERSION = 1
+
 
 def summary(value, store):
     """Keep polling output small while preserving complete local evidence."""
@@ -75,8 +77,19 @@ def unit_options(parser):
     parser.add_argument("--stage", choices=("initial", "followup", "escalated"), default=None)
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+class _StrictParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        kwargs["allow_abbrev"] = False
+        kwargs["add_help"] = False
+        super().__init__(*args, **kwargs)
+
+    def error(self, message):
+        raise ValueError("invalid worker command: " + message)
+
+
+def argument_parser(*, strict=False):
+    """Return the CLI grammar without opening worker state or running a job."""
+    parser = (_StrictParser if strict else argparse.ArgumentParser)(description=__doc__)
     parser.add_argument("--home", help="private shared worker state directory")
     sub = parser.add_subparsers(dest="command", required=True)
     dispatch = sub.add_parser("dispatch", allow_abbrev=False)
@@ -108,29 +121,72 @@ def main(argv=None):
             command.add_argument("--session", required=True)
         if name == "reconcile":
             command.add_argument("--evidence", action="append", required=True)
-    args = parser.parse_args(argv)
+    return parser
+
+
+def run_request(args):
+    """Build the registered unit request, without health, admission or launch."""
+    from chef.workers.unit_requests import build
+
+    if args.command != "run":
+        raise ValueError("expected the worker run operation")
+    if not 0 <= args.wait_seconds <= 3600:
+        raise ValueError("--wait-seconds must be 0..3600")
+    request = build(args)
+    request["managedExecution"] = True
+    if args.record_review or args.close_low:
+        request["recordReview"] = True
+    if args.close_low:
+        request["closeLow"] = True
+    for field, name in (("mode", "mode"), ("profile", "profile"),
+                        ("allowed_profile", "allowedProfiles"), ("stage", "stage")):
+        value = getattr(args, field)
+        if value is not None:
+            request[name] = value
+    return request
+
+
+def request_for_run(argv):
+    """Strict, read-only command preflight shared with policy extensions."""
+    args = argument_parser(strict=True).parse_args(argv)
+    request = run_request(args)
+    args.logical_role = controller.role_name(args.role)
+    return args, request
+
+
+def _dispatch_options(args, request):
+    for field, name in (("mode", "mode"), ("profile", "profile"),
+                        ("allowed_profile", "allowedProfiles"), ("stage", "stage")):
+        value = getattr(args, field)
+        if value is not None:
+            request[name] = value
+    return request
+
+
+def dispatch_request(args):
+    """Build a saved-unit dispatch request without admission or worker state."""
+    from chef.workers.unit_requests import build
+
+    if args.command != "dispatch" or not args.unit or args.request:
+        raise ValueError("dispatch preflight requires a saved unit, without --request")
+    return _dispatch_options(args, build(args))
+
+
+def request_for_dispatch(argv):
+    """Strict saved-unit preflight shared by the CLI and policy extensions."""
+    args = argument_parser(strict=True).parse_args(argv)
+    request = dispatch_request(args)
+    args.logical_role = controller.role_name(args.role)
+    return args, request
+
+
+def main(argv=None):
+    args = argument_parser().parse_args(argv)
     try:
         store = Store(args.home)
         exit_code = 0
         if args.command == "run":
-            from chef.workers.unit_requests import build
-
-            if not 0 <= args.wait_seconds <= 3600:
-                raise ValueError("--wait-seconds must be 0..3600")
-            request = build(args)
-            request["managedExecution"] = True
-            if args.record_review or args.close_low:
-                request["recordReview"] = True
-            if args.close_low:
-                request["closeLow"] = True
-            if args.mode is not None:
-                request["mode"] = args.mode
-            if args.profile is not None:
-                request["profile"] = args.profile
-            if args.allowed_profile is not None:
-                request["allowedProfiles"] = args.allowed_profile
-            if args.stage is not None:
-                request["stage"] = args.stage
+            request = run_request(args)
             value = controller.dispatch(request, store=store)
             value = (controller.wait(value["key"], seconds=args.wait_seconds, store=store)
                      if args.wait_seconds else controller.status(value["key"], store=store))
@@ -144,9 +200,7 @@ def main(argv=None):
             if bool(args.unit) == bool(args.request):
                 raise ValueError("supply a unit or --request, exactly one")
             if args.unit:
-                from chef.workers.unit_requests import build
-
-                request = build(args)
+                request = dispatch_request(args)
             else:
                 if any(getattr(args, field) is not None for field in (
                     "role", "runtime", "session", "request_id", "project", "file", "input_path",
@@ -156,14 +210,7 @@ def main(argv=None):
                 request = stdin_object() if args.request == "-" else controller.read_json(args.request)
                 if args.stored_brief:
                     request["useStoredBrief"] = True
-            if args.mode is not None:
-                request["mode"] = args.mode
-            if args.profile is not None:
-                request["profile"] = args.profile
-            if args.allowed_profile is not None:
-                request["allowedProfiles"] = args.allowed_profile
-            if args.stage is not None:
-                request["stage"] = args.stage
+                request = _dispatch_options(args, request)
             value = controller.dispatch(request, store=store)
         elif args.command == "status":
             value = controller.status(args.key, store=store)

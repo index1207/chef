@@ -28,7 +28,7 @@ from pathlib import Path
 from chef.infrastructure.locking import FileLock
 from chef.infrastructure.storage import atomic_write_bytes, atomic_write_json, make_private_directory
 from chef.verification.execution import process_owner_alive, process_start
-from chef.workers import routing
+from chef.workers import admission, routing
 
 STATUSES = {"reserved", "running", "completed", "failed", "needs-inspection", "cancelled"}
 TERMINAL = {"completed", "failed", "cancelled"}
@@ -80,10 +80,12 @@ class Store:
     def _lock(self):
         return FileLock(self.root / "registry.lock", "Chef worker registry", timeout=10)
 
-    def _read(self):
+    def _read(self, *, required=False):
         if self.path.is_symlink():
             raise ValueError("worker registry cannot be a symbolic link")
         if not self.path.exists():
+            if required:
+                raise ValueError("bound worker registry is missing; inspect its interrupted or removed state: " + str(self.path))
             return {"schema": 1, "cursor": 0, "jobs": {}, "quality": [], "qualityJobs": [], "serviceHealth": {}}
         with self.path.open("rb") as stream:
             raw = stream.read(MAX_STATE_BYTES + 1)
@@ -199,10 +201,11 @@ class Store:
                 changed = True
         return changed
 
-    def reserve(self, request, candidates, *, previous=None, independent=False):
+    def reserve(self, request, candidates, *, previous=None, independent=False, admission_context=None):
         key, request = request_identity(request)
-        with self._lock():
-            state = self._read()
+        with admission.lease(request["project"], self.root, supplied=admission_context) as admitted, self._lock():
+            required_index = admitted.registry_required(self.root)
+            state = self._read(required=required_index)
             changed = self._reconcile(state)
             if key in state["jobs"]:
                 existing = state["jobs"][key]["request"]
@@ -236,6 +239,14 @@ class Store:
                                and item.get("priority", 100) < selected.get("priority", 100)]
                 if unavailable:
                     route["higherPriorityUnavailable"] = unavailable
+            # Bootstrap only a never-published index before requiring it. This
+            # leaves every ordinary first-admission crash safely retryable.
+            # The project lease rejects deletion of an already-required index.
+            if not self.path.exists():
+                if required_index:
+                    raise ValueError("bound worker registry disappeared during admission")
+                self._write(state)
+            admitted.require_registry(self.root)
             job = {"key": key, "token": secrets.token_hex(16), "request": request, "route": route,
                    "status": "reserved", "pid": os.getpid(), "processStart": process_start(os.getpid()),
                    "createdAt": now(), "updatedAt": now(), "cancelRequested": False}

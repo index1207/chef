@@ -116,6 +116,16 @@ Call `chef_delegate` to dispatch a role worker after the owned mission is initia
 roles it can dispatch under `agents.allow`. The selected backend and role limits are
 checked before dispatch. No backend is silently substituted.
 
+An optional task-scoped request may include `unit`, `files` and `taskKind`. When the
+adapter has `taskContracts`, `unit` must identify a registered trusted unit with an
+approved exact file scope. Supplied `files` must be an exact subset of that scope;
+omitting them selects the approved unit scope. An unknown or ambiguous unit fails
+closed. This contract-aware path is currently supported only by the native Hermes
+backend. A request that needs it and selects another backend reports that backend as
+unsupported before dispatch. The legacy routing path remains for requests with no
+task-scoping fields when the adapter has no `taskContracts`; task-scoping fields
+without that contract are rejected.
+
 ### Hermes profile backend
 
 `hermes` is the default backend and supports researcher, dev-small, dev-medium,
@@ -322,6 +332,9 @@ CI runs the synthetic integration suite on macOS, Linux and Windows. Native
 PluginManager loading and hook dispatch can additionally be tested against an
 installed Hermes source in an isolated Hermes home. These checks do not prove
 live provider behavior or an external chat platform's delivery/approval flow.
+The Windows fake host/CLI checks validate the synthetic path only; they do not verify
+native Hermes worker dispatch on macOS or Linux. Native plugin loading and hook checks
+on those platforms are separate, and native worker dispatch remains unverified.
 
 ## Mission transitions and project contracts
 

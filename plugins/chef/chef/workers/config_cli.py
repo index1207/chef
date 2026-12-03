@@ -105,9 +105,9 @@ def sync_codex():
             "instruction": "Restart the Codex session after changing registered roles."}
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="command", required=True)
+def parser():
+    result = argparse.ArgumentParser(description=__doc__)
+    sub = result.add_subparsers(dest="command", required=True)
     show = sub.add_parser("show")
     show.add_argument("--runtime", choices=role_settings.RUNTIMES)
     show.add_argument("--role", choices=role_settings.ROLES)
@@ -115,7 +115,11 @@ def main(argv=None):
     show.add_argument("--stage", choices=role_settings.STAGES, default="initial")
     sync = sub.add_parser("sync-native")
     sync.add_argument("--runtime", choices=("codex",), required=True)
-    args = parser.parse_args(argv)
+    return result
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
     try:
         value = (sync_codex() if args.command == "sync-native" else
                  inspect(args.runtime, args.role, project=args.project, stage=args.stage))

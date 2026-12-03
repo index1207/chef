@@ -3,8 +3,14 @@
 import os
 import re
 import shlex
+import shutil
+import stat
+import sys
+from pathlib import Path
 
 from chef.guards.shell import command_fragments, unquote
+from chef.infrastructure.paths import same_literal_path
+from chef.infrastructure.python import launcher_directory, running_executable
 
 
 def tokens(command):
@@ -12,6 +18,90 @@ def tokens(command):
     if values and values[0] == "&":
         values.pop(0)
     return [unquote(value) for value in values]
+
+
+def single_command_tokens(command, tool="Bash", *, allow_stdin_null=False):
+    """Parse one literal invocation, never discard executable shell syntax.
+
+    This is deliberately smaller than a shell grammar. A POSIX null stdin may
+    be accepted by a caller which explicitly owns that invocation; file input,
+    output redirects, expansion, grouping and command chains are not accepted.
+    """
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("unsupported shell syntax: expected one literal command")
+    source = command.strip()
+    if tool == "PowerShell" and source.startswith("&"):
+        if len(source) < 2 or not source[1].isspace():
+            raise ValueError("unsupported shell syntax: invalid invocation operator")
+        source = source[1:].lstrip()
+    quote = ""
+    index = 0
+    while index < len(source):
+        char = source[index]
+        if char in "\r\n\x00" or char == "`" or source.startswith("$(", index):
+            raise ValueError("unsupported shell syntax: expansion or control character")
+        if quote:
+            if char == quote:
+                quote = ""
+                if index + 1 < len(source) and not source[index + 1].isspace():
+                    raise ValueError("unsupported shell syntax: combined quoted argument")
+            elif char == "$" and quote == '"':
+                raise ValueError("unsupported shell syntax: variable expansion")
+            elif char == "\\" and tool != "PowerShell" and quote == '"' and index + 1 < len(source) and source[index + 1] in '\\"$`':
+                raise ValueError("unsupported shell syntax: escaped quoted argument")
+        elif char in "\"'":
+            if index and not source[index - 1].isspace():
+                raise ValueError("unsupported shell syntax: combined quoted argument")
+            quote = char
+        elif char == "<":
+            if (allow_stdin_null and tool == "Bash" and (not index or source[index - 1].isspace())
+                    and re.fullmatch(r"<\s*/dev/null\s*", source[index:])):
+                source = source[:index].rstrip()
+                break
+            raise ValueError("unsupported shell syntax: input redirection")
+        elif char in ";|&{}()>$%#" or (char == "\\" and tool != "PowerShell"):
+            raise ValueError("unsupported shell syntax: chaining, expansion or redirection")
+        index += 1
+    if quote:
+        raise ValueError("unsupported shell syntax: unterminated quote")
+    try:
+        result = tokens(source)
+    except ValueError as error:
+        raise ValueError("unsupported shell syntax: malformed arguments") from error
+    if not result:
+        raise ValueError("unsupported shell syntax: expected one literal command")
+    return result
+
+
+def classify_unified(arguments):
+    """Classify a unified CLI invocation using the CLI's command catalogue.
+
+    This is routing, not authorization. Consumers must still apply the target
+    command's argument parser and their owner/project policy.
+    """
+    from chef.cli import unified
+
+    values = list(arguments)
+    if not values:
+        raise ValueError("Chef command is required")
+    group, rest = values[0], values[1:]
+    if group == "mission":
+        if rest[:1] and rest[0] in unified.TRANSITIONS:
+            return "lifecycle", rest
+        if rest[:1] == ["enter"]:
+            return "entry", rest[1:]
+        if rest[:1] == ["set"]:
+            return "state", values
+        if rest[:1] and rest[0] in unified.MISSION_STATE:
+            return "state", rest
+        raise ValueError("Unsupported Chef mission operation")
+    if group in unified.STATE_GROUPS:
+        return "state", values
+    if group == "health":
+        return "health", values
+    if group in ("context", "query") or group in unified.GROUPS:
+        return group, rest
+    raise ValueError("Unsupported Chef command")
 
 
 def readonly(command, tool="Bash"):
@@ -80,27 +170,91 @@ def control_invocation(command, tool="Bash"):
             values = tokens(fragment)
         except ValueError:
             continue
-        if not values:
-            continue
-        executable = re.split(r"[\\/]", values[0])[-1].casefold()
-        if re.fullmatch(r"(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?", executable):
-            values = values[1:]
-            while values and values[0].startswith("-"):
-                option = values.pop(0)
-                if option in ("-c", "-m"):
-                    values = []
-                    break
-                if option in ("-X", "-W") and values:
-                    values.pop(0)
-        if not values:
-            continue
-        name = re.split(r"[\\/]", values[0])[-1].casefold()
-        if name in ("mission_state.py", "mission_entry.py", "mission_control.py",
-                    "worker.py", "chef_cli.py", "han-mission", "chef-mission"):
-            result.append((values[0], values[1:]))
-        elif name in ("echo", "write-output") and len(values) > 1 and values[1] in ("han-mission", "chef-mission"):
-            result.append((values[1], values[2:]))
+        invocation = _control_tokens(values)
+        if invocation is not None:
+            result.append(invocation)
     return result
+
+
+def single_control_invocation(command, tool="Bash", *, allow_stdin_null=False):
+    """Return one bounded control invocation or reject unsupported shell forms."""
+    values = single_command_tokens(command, tool, allow_stdin_null=allow_stdin_null)
+    return _control_tokens(values, strict=True)
+
+
+def trusted_python(executable):
+    """Recognize this interpreter or the exact owned launcher Chef creates."""
+    selected = executable if os.path.isabs(executable) else shutil.which(executable)
+    if not selected:
+        return False
+    if same_literal_path(selected, sys.executable):
+        return True
+    try:
+        if same_literal_path(selected, running_executable()):
+            return True
+    except (OSError, ValueError):
+        return False
+    if os.name == "nt":
+        return False
+    try:
+        path = Path(selected)
+        directories = [launcher_directory()]
+        context_path = os.environ.get("CHEF_WORKER_CONTEXT")
+        if context_path and os.path.isabs(context_path):
+            directories.append(launcher_directory(cache_root=Path(context_path).parent / "interpreters"))
+        if not any(same_literal_path(path, directory / name) for directory in directories for name in ("python", "python3")):
+            return False
+        metadata = path.lstat()
+        expected = ("#!/bin/sh\nexec " + shlex.quote(str(Path(sys.executable).absolute())) + ' "$@"\n').encode("utf-8")
+        return (stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid()
+                and metadata.st_size == len(expected)
+                and not metadata.st_mode & 0o022 and os.access(path, os.X_OK)
+                and path.read_bytes() == expected)
+    except (OSError, ValueError):
+        return False
+
+
+def _python_script_arguments(values):
+    values = list(values)
+    while values and values[0].startswith("-"):
+        option = values.pop(0)
+        if option == "--":
+            break
+        if option in ("-B", "-u", "-E", "-I", "-s", "-S", "-P", "-q"):
+            continue
+        if option == "-X" and values and values[0] in ("utf8", "utf8=0", "utf8=1", "warn_default_encoding"):
+            values.pop(0)
+            continue
+        if option in ("-Xutf8", "-Xutf8=0", "-Xutf8=1", "-Xwarn_default_encoding"):
+            continue
+        # -cCODE/-mMODULE are executable modes too, not just their spaced forms.
+        raise ValueError("worker control launcher has unsupported Python options")
+    return values
+
+
+def _control_tokens(values, *, strict=False):
+    values = list(values)
+    if not values:
+        return None
+    executable = re.split(r"[\\/]", values[0])[-1].casefold()
+    if re.fullmatch(r"(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?", executable):
+        try:
+            if strict and not trusted_python(values[0]):
+                raise ValueError("worker control launcher is not the current Chef interpreter")
+            values = _python_script_arguments(values[1:])
+        except ValueError:
+            if strict:
+                raise
+            return None
+    if not values:
+        return None
+    name = re.split(r"[\\/]", values[0])[-1].casefold()
+    if name in ("mission_state.py", "mission_entry.py", "mission_control.py",
+                "worker.py", "chef_cli.py", "han-mission", "chef-mission"):
+        return values[0], values[1:]
+    if name in ("echo", "write-output") and len(values) > 1 and values[1] in ("han-mission", "chef-mission"):
+        return values[1], values[2:]
+    return None
 
 
 def owned_worker_command_denial(payload, command, tool):

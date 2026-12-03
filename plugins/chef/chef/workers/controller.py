@@ -20,8 +20,9 @@ from chef.locations import PLUGIN_ROOT
 from chef.mission import unit_contracts
 from chef.mission.contracts import StateError, UNIT_HEADER, UNITS_FILE
 from chef.mission.storage import read_table, require_unit
+from chef.roles import contracts
 from chef.verification.contracts import VerificationError
-from chef.workers import backends, policy, profiles, review_results, role_settings
+from chef.workers import admission, backends, policy, profiles, review_results, role_settings
 from chef.workers.routing import candidate_key, role_name
 from chef.workers.store import Store, request_identity
 from chef.verification.execution import process_owner_alive, process_start
@@ -193,12 +194,16 @@ def ownership(request, *, brief=False):
     owner = {"runtime": runtime, "session": active.session, "mission": active.id,
              "state": state, "unitContract": binding,
              "timeboxSeconds": int(row["timebox"]) * 60 if str(row.get("timebox", "")).isdecimal() else 0}
+    if adapter.get("taskContracts"):
+        from chef.mission import unit_scope
+
+        owner["taskScopeFiles"] = unit_scope.files(project, row["files"])
     if brief:
         owner["brief"] = {field: row[field] for field in ("goal", "files", "done", "verify", "forbid", "human")}
     return adapter, owner
 
 
-def prepare(value, *, _health_checked=False):
+def prepare(value, *, _health_checked=False, lock_context=None, admission_context=None, workers_root=None):
     if not isinstance(value, dict):
         raise ValueError("worker request must be an object")
     request = dict(value)
@@ -232,6 +237,7 @@ def prepare(value, *, _health_checked=False):
     requested_role = request["role"].removeprefix("chef:")
     request["role"] = role_name(request["role"])
     adapter, owner = ownership(request, brief=True) if reuse else ownership(request)
+    contracts.prepare_request(adapter, request, scope=owner.get("taskScopeFiles"))
     request["unitContract"] = owner["unitContract"]
     if reuse:
         brief = owner.pop("brief")
@@ -254,7 +260,7 @@ def prepare(value, *, _health_checked=False):
     if owner.get("timeboxSeconds", 0) > 0 and timeout > owner["timeboxSeconds"]:
         raise ValueError("worker timeout exceeds the approved unit timebox")
     role_key = requested_role if requested_role in ("audit", "research", "implement", "implementSmall", "verify", "review", "reviewSmall") else ROLE_KEYS[request["role"]]
-    roles = adapter.get("roles", {})
+    roles = contracts.task_roles(adapter, request)
     default_role = roles.get(role_key, roles.get("review") if role_key == "audit" else None) or "chef:" + request["role"]
     actual_role = text(request.get("actualRole", default_role), "actual role")
     if actual_role not in (default_role, "chef:" + request["role"]):
@@ -279,7 +285,7 @@ def prepare(value, *, _health_checked=False):
     role = request["role"].removeprefix("chef:")
     if role not in READ_ONLY and role != "verifier" and not request["files"]:
         raise ValueError("write workers require an explicit files scope")
-    for key in ("requiredTools", "hostTools", "hostRoles"):
+    for key in ("requiredTools", "requiredCapabilities", "hostTools", "hostRoles"):
         request[key] = string_list(request.get(key, []), key)
     observed = request.get("hostRoleSettings", {})
     if not isinstance(observed, dict) or set(observed) - set(request["hostRoles"]):
@@ -301,16 +307,19 @@ def prepare(value, *, _health_checked=False):
     from chef.health import service as health
 
     health_result = health.run(project, owner["runtime"], adapter=adapter, repair=True,
-                               prepared=prepared, roles=(request["role"],), stage=stage, request=request)
+                               prepared=prepared, roles=(request["role"],), stage=stage, request=request,
+                               lock_context=lock_context, admission_context=admission_context, workers_root=workers_root)
     if health_result["status"] not in ("healthy", "repaired", "reload-required"):
         raise ValueError("project health requires attention: " + json.dumps(health.public(health_result), ensure_ascii=False))
     fresh_adapter = health_result.get("_adapter", adapter)
     if fresh_adapter != adapter:
         if _health_checked:
             raise ValueError("adapter changed repeatedly during health repair")
-        return prepare({**value, "unitContract": owner["unitContract"]}, _health_checked=True)
+        return prepare({**value, "unitContract": owner["unitContract"]}, _health_checked=True,
+                       lock_context=lock_context, admission_context=admission_context, workers_root=workers_root)
     request["resolvedRoleDefinitions"] = health_result.get("roleDefinitions", {})
     request["nativeReloadRequired"] = health_result.get("reloadRequired", False)
+    request["healthWatch"] = health_result.get("_watch", {})
     resolved = policy.resolve(request, settings, owner_runtime=owner["runtime"], role=request["role"],
                               global_workers=prepared[0][1])
     request["mode"] = resolved["mode"]
@@ -337,7 +346,8 @@ def prepare(value, *, _health_checked=False):
                                      "implementation": request["implementation"]})
     intent = {key: item for key, item in request.items()
               if key not in ("before", "beforeFiles", "inputDigest", "ownerRuntime", "ownerSession", "ownerPid",
-                             "resolvedRoleSettings", "resolvedRoleDefinitions", "nativeReloadRequired", "explicitRolePreferences")}
+                             "resolvedRoleSettings", "resolvedRoleDefinitions", "nativeReloadRequired", "explicitRolePreferences",
+                             "healthWatch")}
     request["submissionIntent"] = digest(intent)
     request["condition"] = digest({"project": project, "condition": request.get("condition", ""),
                                     "adapter": request["adapterDigest"], "implementation": request["implementation"]})
@@ -349,7 +359,8 @@ def effective_roles(adapter, request):
 
 
 def worker_settings(adapter, request):
-    result = backends.bindings.settings({**adapter, "roles": effective_roles(adapter, request)}, request["project"],
+    selected = backends.bindings.request_adapter(adapter, request)
+    result = backends.bindings.settings(selected, request["project"],
                                         runtimes=request.get("allowedRuntimes", backends.RUNTIMES))
     result["observedNativeRoles"] = request.get("hostRoleSettings", {})
     if "resolvedRoleDefinitions" in request:
@@ -383,8 +394,15 @@ def available_candidates(adapter, request, owner):
                 selected = request.get("resolvedRoleSettings", {}).get(candidate["runtime"], {})
                 observed = request.get("hostRoleSettings", {}).get(request["actualRole"])
                 if observed is not None and all(observed[key] == selected.get(key) for key in ("model", "effort")):
+                    from chef.workers import read_operations
+
                     candidate.update(available=True, tools=request["hostTools"], policy="",
                                      model=selected["model"], effort=selected["effort"], sources=selected["sources"])
+                    candidate["capabilities"] = [*request["hostTools"], *read_operations.capabilities(
+                        request["hostTools"], structured=False)]
+        missing = sorted(set(request.get("requiredCapabilities", ())) - set(candidate.get("capabilities", ())))
+        if missing:
+            candidate.update(available=False, error="required capabilities unavailable: " + ", ".join(missing))
     return candidates
 
 
@@ -447,10 +465,10 @@ def submission_paths(store, request):
     identity = digest({"workspace": [workspace.st_dev, workspace.st_ino],
                        "mission": request["mission"], "requestId": request["requestId"]})
     return (Path(store.root) / "submissions" / (identity + ".json"),
-            str(Path(store.root) / "admission" / (digest([workspace.st_dev, workspace.st_ino]) + ".lock")))
+            str(admission.project_path(request["project"], store.root)))
 
 
-def dispatch(value, *, store=None, launch=None):
+def dispatch(value, *, store=None, launch=None, _health_retry=False):
     store = store or Store()
     source_intent = None
     if isinstance(value, dict) and value.get("managedExecution") is True:
@@ -463,9 +481,17 @@ def dispatch(value, *, store=None, launch=None):
             existing = existing_submission(store, value, submission, source_intent=source_intent)
             if existing is not None:
                 return existing
-    request, adapter, owner = prepare(value)
-    submission, gate = submission_paths(store, request)
-    with FileLock(gate, "worker admission", timeout=10):
+    # Use one order everywhere: canonical maintenance -> project admission ->
+    # short registry mutations. Authentication never owns either project lock.
+    from chef.health import service as health
+
+    project = value.get("project") if isinstance(value, dict) else None
+    runtime = value.get("ownerRuntime") if isinstance(value, dict) else None
+    if not isinstance(project, str) or not Path(project).is_absolute() or not Path(project).is_dir():
+        raise ValueError("project must be an existing absolute directory")
+    with health.maintenance_lock(project, runtime) as maintenance, admission.lease(project, store.root) as admitted:
+        request, adapter, owner = prepare(value, lock_context=maintenance, admission_context=admitted, workers_root=store.root)
+        submission, gate = submission_paths(store, request)
         existing = existing_submission(store, request, submission, source_intent=source_intent)
         if existing is not None:
             return existing
@@ -494,7 +520,7 @@ def dispatch(value, *, store=None, launch=None):
                 and prior["route"].get("policy", "") == candidate.get("policy", "") and session):
             request["resumeSession"] = text(session, "previous session")
             previous = {name: prior["route"][name] for name in ("runtime", "profile", "accountKey") if name in prior["route"]}
-    with FileLock(gate, "worker admission", timeout=10):
+    with health.maintenance_lock(project, owner["runtime"]), admission.lease(project, store.root) as admitted:
         existing = existing_submission(store, request, submission, source_intent=source_intent)
         if existing is not None:
             return existing
@@ -504,25 +530,39 @@ def dispatch(value, *, store=None, launch=None):
         if (input_snapshot(request["project"], request["inputPaths"]) != request["before"]
                 or snapshot(request["project"], request["files"]) != request["beforeFiles"]):
             raise ValueError("worker files changed during admission")
-        check_conflicts(store, request)
-        record = store.reserve(request, candidates, previous=previous,
-                               independent=bool(request.get("independent", False)))
-        directory = attempt_directory(store, record)
-        native = profiles.is_native(record["route"], request, owner)
-        if record.get("created"):
-            atomic_write_json(directory / "request.json", request)
-            if native:
-                atomic_write_json(directory / "native.json", {"mode": "native", "owner": owner})
-            saved = {"key": record["key"], "intent": request["submissionIntent"]}
-            if source_intent:
-                saved["sourceIntent"] = source_intent
-            atomic_write_json(submission, saved, create_parents=True)
-            if not native:
-                try:
-                    (launch or launch_supervisor)(store, record, directory)
-                except BaseException as error:
-                    store.finish(record["key"], record["token"], {"ok": False, "error": str(error)}, status="needs-inspection")
-                    raise
+        if request.get("healthWatch") and not health.current_watch(request["healthWatch"]):
+            if _health_retry:
+                raise ValueError("project generation changed repeatedly during worker admission")
+            retry = True
+        else:
+            retry = False
+        if not retry:
+            return _reserve_dispatch(store, request, candidates, previous, owner, submission, source_intent, launch, admitted)
+    # Exit both project contexts before retrying preparation.
+    return dispatch(value, store=store, launch=launch, _health_retry=True)
+
+
+def _reserve_dispatch(store, request, candidates, previous, owner, submission, source_intent, launch, admitted):
+    """Publish a submission while the caller owns maintenance and admission."""
+    check_conflicts(store, request)
+    record = store.reserve(request, candidates, previous=previous,
+                           independent=bool(request.get("independent", False)), admission_context=admitted)
+    directory = attempt_directory(store, record)
+    native = profiles.is_native(record["route"], request, owner)
+    if record.get("created"):
+        atomic_write_json(directory / "request.json", request)
+        if native:
+            atomic_write_json(directory / "native.json", {"mode": "native", "owner": owner})
+        saved = {"key": record["key"], "intent": request["submissionIntent"]}
+        if source_intent:
+            saved["sourceIntent"] = source_intent
+        atomic_write_json(submission, saved, create_parents=True)
+        if not native:
+            try:
+                (launch or launch_supervisor)(store, record, directory)
+            except BaseException as error:
+                store.finish(record["key"], record["token"], {"ok": False, "error": str(error)}, status="needs-inspection")
+                raise
     return {**record, "native": native, "actualRole": request["actualRole"], "brief": request["prompt"] if native else None}
 
 

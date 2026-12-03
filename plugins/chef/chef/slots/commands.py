@@ -763,9 +763,23 @@ def describe_launch(config, command):
 
 
 def before_run_failure(config, name, launch_mode, session_id):
-    results = Runner(config, "beforeRun").run_steps(
-        name, config.before_run_steps(name, launch_mode, session_id)
-    )
+    from chef.workers import admission
+
+    # Callers already hold the canonical slot lock. Extension publication and
+    # the subsequent common check share dispatch's project admission boundary.
+    with admission.lease(config.slot_path(name)) as admitted:
+        return _before_run_admitted(config, name, launch_mode, session_id, admitted)
+
+
+def _before_run_admitted(config, name, launch_mode, session_id, admitted):
+    from chef.workers import admission
+
+    steps = config.before_run_steps(name, launch_mode, session_id)
+    if steps:
+        with admission.operation(config.slot_path(name), "beforeRun", supplied=admitted):
+            results = Runner(config, "beforeRun").run_steps(name, steps)
+    else:
+        results = []
     failure = first_failure(results)
     if failure:
         return failure.failure_text()
@@ -780,7 +794,8 @@ def before_run_failure(config, name, launch_mode, session_id):
                 adapter = config.adapter
             checked = health.run(config.slot_path(name), config.runtime, adapter=adapter, repair=True,
                                  lock_context={"slotLockPath": config.slot_lock_path(name),
-                                               "slotLockOwnerPid": os.getpid(), "slot": name})
+                                               "slotLockOwnerPid": os.getpid(), "slot": name,
+                                               "managerProject": config.main}, admission_context=admitted)
             if checked["status"] not in ("healthy", "repaired", "reload-required"):
                 return "health: " + json.dumps(health.public(checked), ensure_ascii=False)
             config.health_role_definitions = getattr(config, "health_role_definitions", {})

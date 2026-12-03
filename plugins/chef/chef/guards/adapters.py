@@ -369,6 +369,16 @@ def file_overlay(adapter, runtime, source):
     return merge_local(merge_local(base, selected), platform_overlay(selected, source + ".runtimes." + runtime))
 
 
+def file_requirements(adapter, runtime, source):
+    """Collect only active layers; required membership is additive across them."""
+    platform = platform_overlay(adapter, source)
+    runtime_layers = (runtime_overlay(adapter, runtime, source),
+                      runtime_overlay(platform, runtime, source + ".platforms." + platform_name()))
+    layers = (adapter, platform, *runtime_layers,
+              *(platform_overlay(layer, source + ".runtimes." + runtime) for layer in runtime_layers))
+    return [layer["requirements"] for layer in layers if "requirements" in layer]
+
+
 def load_adapter(adapter_path, problems=None, runtime="claude"):
     if problems is None:
         problems = []
@@ -379,10 +389,17 @@ def load_adapter(adapter_path, problems=None, runtime="claude"):
     if not isinstance(adapter, dict):
         raise GuardOff(f"adapter.json schema 가 1이 아님 ({adapter_path})")
     local = read_local(adapter_path, problems)
+    requirements = (file_requirements(adapter, runtime, "adapter.json")
+                    + file_requirements(local, runtime, "local.json"))
     adapter = merge_local(file_overlay(adapter, runtime, "adapter.json"), file_overlay(local, runtime, "local.json"))
     if adapter.get("schema") != SUPPORTED_SCHEMA:
         raise GuardOff(f"adapter.json schema 가 1이 아님 ({adapter_path})")
-    return adapter
+    from chef.roles.contracts import apply_requirements
+
+    try:
+        return apply_requirements(adapter, requirements)
+    except ValueError as error:
+        raise GuardOff(f"adapter requirements invalid ({adapter_path}): {error}") from error
 
 
 def state_dir_of(project, adapter):

@@ -2,6 +2,10 @@
   "chef_cli.py": {
     "module": "chef.cli.unified"
   },
+  "extension_host.py": {
+    "module": "chef.infrastructure.extension_host",
+    "noBytecode": true
+  },
   "worker.py": {
     "module": "chef.workers.cli"
   },

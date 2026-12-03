@@ -474,6 +474,9 @@ DELEGATE_SCHEMA = {
         "role": {"type": "string", "description": "Configured Chef role name"},
         "prompt": {"type": "string", "description": "Self-contained worker task"},
         "timeout": {"type": "integer", "minimum": 10, "maximum": 3600, "default": 600},
+        "unit": {"type": "string", "description": "Registered mission unit; required when task contracts are declared"},
+        "files": {"type": "array", "items": {"type": "string"}, "description": "Exact project-relative assignment files"},
+        "taskKind": {"type": "string", "description": "Adapter-declared task kind, when scope alone is ambiguous"},
     }, "required": ["role", "prompt"], "additionalProperties": False},
 }
 

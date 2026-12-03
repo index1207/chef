@@ -51,7 +51,7 @@ def inspect_head(cwd):
 
 
 class ResearchJob:
-    def __init__(self, cwd, state, active, checker, slot):
+    def __init__(self, cwd, state, active, checker, slot, settings=None):
         self.cwd = Path(cwd).resolve(strict=True)
         self.state = Path(state)
         self.active = active
@@ -64,7 +64,8 @@ class ResearchJob:
         self.child_id = None
         from chef.runtimes.hermes.contracts import ReadSources, settings_for
 
-        self.sources = ReadSources(settings_for(self.cwd).get("readOnlySources"))
+        settings = settings_for(self.cwd) if settings is None else settings
+        self.sources = ReadSources(settings.get("readOnlySources"))
         for path in self.sources.files:
             source = Path(path)
             if source.is_relative_to(self.cwd) or source.is_relative_to(self.state.resolve()):

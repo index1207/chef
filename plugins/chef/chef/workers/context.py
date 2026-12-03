@@ -97,24 +97,57 @@ def denial(payload):
         return "role workers cannot delegate more work"
     if inputs.get("run_in_background"):
         return "role workers cannot detach background commands"
-    from chef.guards.commands import control_invocation, readonly
+    from chef.guards.commands import control_invocation, readonly, single_control_invocation
+    from chef.workers.read_operations import invocation_denial as read_query_denial, native_read_denial, readonly_shell_denial
 
-    control_read = False
-    for script, arguments in control_invocation(command, tool):
-        from chef.workers.verification import permitted, control_read as query
+    read_query = read_query_denial(payload)
+    if read_query:
+        return read_query
+    read_scope = native_read_denial(payload)
+    if read_scope:
+        return read_scope
+    control_read = read_query is not None
+    controls = control_invocation(command, tool)
+    if controls and not control_read:
+        from chef.workers.verification import permitted, invocation_denial, control_read_denial
 
-        if permitted(script, arguments, data):
-            continue
-        if not query(script, arguments):
-            return "role workers cannot change mission or delegation state"
-        control_read = len(mission.command_fragments(command, tool)) == 1 and not any(char in command for char in ">&<")
+        null_stdin = False
+        try:
+            invocation = single_control_invocation(command, tool)
+        except ValueError as error:
+            # Only an owner-bound verifier can opt into POSIX null stdin.
+            if data.get("role") != "verifier" or not data.get("owner", {}).get("verification"):
+                return str(error)
+            try:
+                invocation = single_control_invocation(command, tool, allow_stdin_null=True)
+                null_stdin = True
+            except ValueError as error:
+                return str(error)
+        if invocation is None or len(controls) != 1:
+            return "worker control operation requires one literal Chef invocation"
+        script, arguments = invocation
+        if not permitted(script, arguments, data):
+            if null_stdin:
+                return invocation_denial(script, arguments, data)
+            from chef.workers.read_operations import read_base
+
+            read_denial = control_read_denial(script, arguments, data, cwd=read_base(payload, data))
+            if read_denial is None:
+                return invocation_denial(script, arguments, data)
+            if read_denial:
+                return read_denial
+            control_read = True
+    if not control_read:
+        read_scope = readonly_shell_denial(payload)
+        if read_scope:
+            return read_scope
     allowed = {"Read", "Grep", "Glob", "WebFetch", "WebSearch"}
     if data["role"] not in READ_ONLY or readonly(command, tool) or control_read:
         allowed.update(("Bash", "PowerShell"))
     if data["role"] in ("dev-small", "dev-medium"):
         allowed.update(("Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch", "ApplyPatch"))
     if tool not in allowed:
-        return "tool is outside the assigned worker role"
+        return "tool is outside the assigned worker role; the requested operation is not an available read capability"
     targets = questions.tool_targets(payload)
     if command:
         paths, trees = questions.shell_targets(command, tool, payload["cwd"], mission)

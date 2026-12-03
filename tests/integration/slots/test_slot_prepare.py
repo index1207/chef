@@ -1,5 +1,7 @@
 """Prepare failures and Perforce client mismatches refuse the slot."""
 import json
+import os
+from chef.infrastructure import locking
 import sys
 
 import pytest
@@ -152,3 +154,22 @@ def test_client_is_main_and_foreign_root_are_refused(project):
     code, out, _ = project["run"]("remove", "x", "--yes")
     assert code == slots.FAILED and "Root" in out
     assert (project["slot_root"] / "x").is_dir()
+
+
+def test_before_run_extension_owns_the_dispatch_admission_lease(project, monkeypatch):
+    from chef.workers import admission
+
+    original = slots.Runner.run_steps
+    seen = []
+
+    def run_steps(runner, name, steps):
+        if runner.namespace == "beforeRun":
+            path = admission.project_path(runner.config.slot_path(name))
+            seen.append(locking.FileLock(path, "observe admission").read_pid())
+            assert seen[-1] == os.getpid()
+        return original(runner, name, steps)
+
+    monkeypatch.setattr(slots.Runner, "run_steps", run_steps)
+    project["write"]([project["step"]("one", 0)], beforeRun=[project["step"]("extension", 0)])
+    assert project["run"]("create", "x")[0] == slots.OK
+    assert seen == [os.getpid()]

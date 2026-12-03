@@ -19,6 +19,32 @@ def same_path(first, second):
         return canonical_path(first) == canonical_path(second)
 
 
+def same_literal_path(first, second):
+    """Compare fixed absolute path expressions without granting inode aliases.
+
+    Callers use this for executable authority, where a workspace hardlink or
+    symlink must not acquire the permission of its target. Traversal components
+    are rejected before normalization because a link followed by ``..`` may
+    have different filesystem semantics.
+    """
+    def expression(value):
+        if not value:
+            return None
+        try:
+            value = os.fspath(value)
+            if not isinstance(value, str) or "\x00" in value or not os.path.isabs(value):
+                return None
+            parts = value.replace("\\", "/").split("/") if os.name == "nt" else value.split("/")
+            if any(part in (".", "..") for part in parts):
+                return None
+            return os.path.normcase(os.path.abspath(value))
+        except (TypeError, ValueError, OSError):
+            return None
+
+    left, right = expression(first), expression(second)
+    return left is not None and left == right
+
+
 def canonical_path(path):
     """Resolve aliases in existing parents, including for a not-yet-created path."""
     return os.path.normcase(os.path.realpath(os.path.abspath(path)))

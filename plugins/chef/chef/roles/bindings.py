@@ -9,6 +9,7 @@ from pathlib import Path
 from chef.guards.slot_binding import read_slot_binding
 from chef.infrastructure.paths import same_path
 from chef.locations import PLUGIN_ROOT
+from chef.roles import contracts
 
 
 ALIASES = {"research": "researcher", "implement": "dev-medium", "implementSmall": "dev-small",
@@ -36,6 +37,7 @@ def project_role(role, settings):
 
 
 def request_adapter(adapter, request=None):
+    adapter = contracts.request_adapter(adapter, request or {})
     if not request or "actualRole" not in request:
         return adapter
     role = role_name(request["role"])
@@ -85,7 +87,9 @@ def settings(adapter, project=None, *, variables=None, runtimes=RUNTIMES, all_na
     if not isinstance(entries, dict):
         raise ValueError("slots.codexAgentConfigs must be an object")
     context = values(adapter, project, variables)
-    selected_aliases = set(result["projectRoles"].values()) | {"chef:" + role for role in ROLES}
+    task_roles = {role for contract in contracts.task_contracts(adapter).values()
+                  for role in contract.get("roles", {}).values()}
+    selected_aliases = set(result["projectRoles"].values()) | task_roles | {"chef:" + role for role in ROLES}
     for alias, entry in entries.items():
         if not all_native and alias not in selected_aliases:
             continue
@@ -107,7 +111,9 @@ def native_entries(adapter, project, *, variables=None):
     resolved = settings(adapter, project, variables=variables, runtimes=("codex",), all_native=True)
     declared = adapter.get("slots", {}).get("codexAgentConfigs", {})
     selected = dict(declared)
-    for alias in resolved["projectRoles"].values():
+    task_roles = [role for contract in contracts.task_contracts(adapter).values()
+                  for role in contract.get("roles", {}).values()]
+    for alias in [*resolved["projectRoles"].values(), *task_roles]:
         if alias.removeprefix("chef:") in resolved["roleDefinitions"].get("codex", {}):
             selected.setdefault(alias, {"description": "Project role " + alias})
     return [(alias, resolved["roleDefinitions"]["codex"][alias.removeprefix("chef:")], entry["description"])

@@ -6,6 +6,20 @@ from pathlib import Path, PureWindowsPath
 from chef.infrastructure.paths import inside_real_root
 
 
+def _entry(root, entry):
+    if not isinstance(entry, str) or not entry or entry != entry.strip():
+        return None
+    value = entry.replace("\\", "/")
+    if (PureWindowsPath(value).anchor or any(char in value for char in '*?[]:"<>|')
+            or any(ord(char) < 32 for char in value)
+            or any(part in ("", ".", "..") for part in value.split("/"))):
+        return None
+    target = root / value
+    if not inside_real_root(root, target) or target.resolve() != target:
+        return None
+    return value, target
+
+
 def files(project, cell):
     structured = cell.startswith("[")
     try:
@@ -17,16 +31,47 @@ def files(project, cell):
     root = Path(project).resolve()
     result = []
     for entry in entries:
-        if not isinstance(entry, str) or not entry or entry != entry.strip():
+        checked = _entry(root, entry)
+        if checked is None:
             return []
-        value = entry.replace("\\", "/")
-        if (PureWindowsPath(value).anchor or any(char in value for char in '*?[]:"<>|')
-                or any(ord(char) < 32 for char in value)
-                or any(part in ("", ".", "..") for part in value.split("/"))):
-            return []
-        target = root / value
-        if (not inside_real_root(root, target) or target.resolve() != target
-                or target.is_dir() or (not structured and not target.is_file())):
+        value, target = checked
+        if target.is_dir() or (not structured and not target.is_file()):
             return []
         result.append(value)
     return list(dict.fromkeys(result))
+
+
+def declared_scope(project, cell):
+    """Read exact unit files or literal legacy file and directory declarations.
+
+    File dispatch keeps using ``files``. Extensions validating an existing unit
+    may preserve an explicit directory or clearly named creation target without
+    guessing prose or globs. Ambiguous new names require a structured file list.
+    """
+    if not isinstance(cell, str):
+        return []
+    if cell.startswith("["):
+        return [{"path": value, "kind": "file"} for value in files(project, cell)]
+    root = Path(project).resolve()
+    result = []
+    for entry in (value for value in cell.split(",") if value):
+        explicit = entry.endswith(("/", "\\"))
+        checked = _entry(root, entry[:-1] if explicit else entry)
+        if checked is None:
+            return []
+        value, target = checked
+        if not explicit and target.is_file():
+            kind = "file"
+        elif not target.is_file() and (explicit or target.is_dir()):
+            kind = "directory"
+        # Preserve a clearly named legacy creation target as one exact file,
+        # never a prefix. Bare words or prose require a structured file list.
+        elif (not explicit and not target.exists() and not any(char.isspace() for char in value)
+                and ("/" in value or Path(value).suffix)):
+            kind = "file"
+        else:
+            return []
+        scope = {"path": value, "kind": kind}
+        if scope not in result:
+            result.append(scope)
+    return result

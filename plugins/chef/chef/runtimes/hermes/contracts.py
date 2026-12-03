@@ -1,6 +1,7 @@
 """Explicit, hash-bound read sources and project role definitions for native jobs."""
 
 import hashlib
+import copy
 import os
 import re
 import stat
@@ -24,7 +25,92 @@ def native_routing(value):
 
 def settings_for(cwd):
     located = mission.locate_adapter({"cwd": str(cwd), "han_runtime": "hermes"})
-    return read_adapter(located.adapter_path, "hermes").get("workers", {}) if located else {}
+    adapter = read_adapter(located.adapter_path, "hermes") if located else {}
+    if adapter.get("taskContracts"):
+        raise ValueError("Hermes task contracts require settings bound by chef_delegate to a registered unit")
+    return adapter.get("workers", {})
+
+
+def task_assignment(adapter, arguments, cwd, folder):
+    """Bind native role policy to the same trusted unit contract as CLI workers."""
+    if not adapter.get("taskContracts"):
+        if any(key in arguments for key in ("unit", "files", "taskKind")):
+            raise ValueError("Hermes task scope requires adapter.taskContracts")
+        return None
+    from chef.mission import unit_scope
+    from chef.mission.contracts import StateError, UNIT_HEADER, UNIT_ID, UNITS_FILE
+    from chef.mission.storage import read_table, require_unit
+    from chef.roles import bindings, contracts
+
+    unit = arguments.get("unit")
+    if not isinstance(unit, str) or not UNIT_ID.fullmatch(unit):
+        raise ValueError("Hermes task contracts require a registered unit")
+    try:
+        row = require_unit(read_table(Path(folder) / UNITS_FILE, UNIT_HEADER), unit)
+    except StateError as error:
+        raise ValueError(str(error)) from error
+    role = arguments["role"].removeprefix("chef:")
+    request = {"role": role, "files": arguments.get("files", [])}
+    if "taskKind" in arguments:
+        request["taskKind"] = arguments["taskKind"]
+    scope = unit_scope.files(cwd, row["files"])
+    if not scope:
+        raise ValueError("Hermes task contracts require an approved unit with an exact file scope")
+    requested = request["files"]
+    if not isinstance(requested, list):
+        raise ValueError("Hermes task files must be an array")
+    approved = {os.path.normcase(os.path.normpath(path)): path for path in scope}
+    selected_files = []
+    for path in requested or scope:
+        normalized = contracts.relative(path, "Hermes task files")
+        approved_path = approved.get(os.path.normcase(os.path.normpath(normalized)))
+        if approved_path is None:
+            raise ValueError("Hermes task file is outside the approved unit scope: " + normalized)
+        if approved_path not in selected_files:
+            selected_files.append(approved_path)
+    request["files"] = selected_files
+    contracts.prepare_request(adapter, request, scope=scope)
+    selected = bindings.request_adapter(adapter, request)
+    settings = copy.deepcopy(selected.get("workers", {}))
+    if not isinstance(settings, dict):
+        raise ValueError("workers must be an object")
+    definitions = settings.get("roleContracts", {})
+    if not isinstance(definitions, dict):
+        raise ValueError("workers.roleContracts must be an object")
+    purpose = contracts.ROLE_PURPOSES[role]
+    actual = selected.get("roles", {}).get(purpose, "chef:" + role)
+    default_role = actual in (role, "chef:" + role)
+    definition = definitions.get("chef:" + role if default_role else actual)
+    if definition is None and not default_role:
+        definition = definitions.get(actual.removeprefix("chef:"))
+    if definition is None and not default_role:
+        raise ValueError("Hermes native role contract is unavailable: " + actual)
+    # Legacy logical keys may point at a different domain. A default Chef role
+    # uses its native body unless its exact, namespaced alias was registered.
+    settings["roleContracts"] = {role: copy.deepcopy(definition)} if definition is not None else {}
+    settings["taskContract"] = copy.deepcopy(request.get("taskContract", {}))
+    settings["taskScopeFiles"] = list(selected_files)
+    settings["taskKind"] = request.get("taskKind")
+    settings["actualRole"] = actual
+    return {"settings": settings, "request": request, "actualRole": actual}
+
+
+def native_requirements(request):
+    """Advertise only native tools and operations this host actually exposes."""
+    role = request["role"]
+    tools = {"Read"}
+    if role in ("dev-small", "dev-medium"):
+        tools.update(("Write", "Edit", "Bash"))
+    elif role == "verifier":
+        tools.add("Bash")
+    missing = sorted(set(request.get("requiredTools", [])) - tools)
+    if missing:
+        raise ValueError("Hermes native worker does not support required tools: " + ", ".join(missing))
+    # Native read supports bounded text and directory listing, not the CLI
+    # search/extension-query protocol. Do not advertise those capabilities.
+    missing = sorted(set(request.get("requiredCapabilities", [])) - {"read.file"})
+    if missing:
+        raise ValueError("Hermes native worker does not support required capabilities: " + ", ".join(missing))
 
 
 class ReadSources:

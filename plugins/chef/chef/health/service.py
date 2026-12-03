@@ -5,15 +5,17 @@ import hashlib
 import json
 import os
 import re
-import subprocess
+import sys
 from pathlib import Path
 
 from chef.health import managed
-from chef.infrastructure import configuration, user_config
-from chef.infrastructure.locking import FileLock
-from chef.infrastructure.paths import same_path
+from chef.infrastructure import cli_process, configuration, extension_host, user_config
+from chef.infrastructure.fingerprints import execution_digest
+from chef.infrastructure.locking import FileLock, thread_lock_of
+from chef.infrastructure.paths import same_literal_path, same_path
+from chef.infrastructure.python import running_executable
 from chef.roles import bindings
-from chef.workers import backends, config_cli, policy, preflight, role_settings
+from chef.workers import admission, backends, config_cli, policy, preflight, role_settings
 
 
 def state_directory(project):
@@ -57,13 +59,14 @@ def provider_specs(adapter):
         raise ValueError("health.providers must be an array")
     seen = set()
     for item in providers:
-        if (not isinstance(item, dict) or set(item) - {"id", "command", "timeoutSeconds"}
+        if (not isinstance(item, dict) or set(item) - {"id", "command", "extension", "timeoutSeconds"}
                 or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", str(item.get("id", "")))
                 or item["id"] in seen):
             raise ValueError("health providers need unique stable IDs")
-        command = item.get("command")
+        command = extension_host.resolve(item, legacy_key="command")
         if (not isinstance(command, list) or not command
-                or any(not isinstance(value, str) or not value or "\x00" in value for value in command)
+                or any(not isinstance(value, str) or "\x00" in value
+                       or (not value and "extension" not in item) for value in command)
                 or not os.path.isabs(command[0])):
             raise ValueError("health provider command must start with an absolute executable")
         timeout = item.get("timeoutSeconds", 60)
@@ -73,14 +76,28 @@ def provider_specs(adapter):
     return providers
 
 
-@contextlib.contextmanager
-def maintenance_lock(project, runtime, supplied=None):
-    if supplied:
-        yield supplied
-        return
+def provider_identity(spec):
+    """Bind cached results to registration, extension code and the current host."""
+    if "extension" not in spec:
+        return managed.digest(managed.json_bytes(spec))
+    command = extension_host.resolve(spec, legacy_key="command")
+    declaration = extension_host.validate_declaration(spec["extension"])
+    executable = running_executable() if same_literal_path(command[0], sys.executable) else Path(command[0]).resolve(strict=True)
+    paths = [Path(declaration["entrypoint"]), executable,
+             (extension_host.PLUGIN_ROOT / "extension_host.py").resolve(strict=True)]
+    authority = watch(map(str, paths))
+    if any(value is None for value in authority.values()):
+        raise ValueError("health provider execution authority is missing")
+    return managed.digest(managed.json_bytes({"registration": spec, "command": command,
+                                              "authority": authority, "implementation": execution_digest()}))
+
+
+def maintenance_identity(project, runtime, *, manager_project=None, slot_name=None):
     from chef.guards.slot_binding import read_slot_binding
 
     binding = read_slot_binding(project)
+    if not binding and manager_project and slot_name:
+        binding = {"project": manager_project, "slot": slot_name}
     if binding.get("slot") and binding.get("project"):
         from chef.slots.configuration import Config
 
@@ -88,33 +105,66 @@ def maintenance_lock(project, runtime, supplied=None):
         config = Config(located, configuration.read_adapter(located.adapter_path, runtime), runtime)
         if not same_path(config.slot_path(binding["slot"]), project):
             raise managed.Conflict("health slot identity differs from the canonical manager")
-        path = config.slot_lock_path(binding["slot"])
-        with FileLock(path, "slot health", timeout=5):
-            yield {"slotLockPath": path, "slotLockOwnerPid": os.getpid(), "slot": binding["slot"]}
-    else:
-        with FileLock(str(state_directory(project) / "project.lock"), "project health", timeout=5):
-            yield {}
+        return config.slot_lock_path(binding["slot"]), binding["slot"]
+    return str(state_directory(project) / "project.lock"), ""
 
 
-def provider(spec, project, runtime, *, repair, context):
+@contextlib.contextmanager
+def maintenance_lock(project, runtime, supplied=None):
+    path, slot = maintenance_identity(project, runtime,
+                                     manager_project=supplied.get("managerProject") if isinstance(supplied, dict) else None,
+                                     slot_name=supplied.get("slot") if isinstance(supplied, dict) else None)
+    if supplied is not None:
+        selected = supplied.get("slotLockPath") if isinstance(supplied, dict) else None
+        pid = supplied.get("slotLockOwnerPid") if isinstance(supplied, dict) else None
+        if (not isinstance(selected, str) or not os.path.isabs(selected) or not same_path(selected, path)
+                or pid != os.getpid() or not thread_lock_of(path).locked()
+                or FileLock(path, "slot health").read_pid() != pid):
+            raise managed.Conflict("health requires an active canonical maintenance lock")
+        yield supplied
+        return
+    with FileLock(path, "slot health" if slot else "project health", timeout=5):
+        yield {"slotLockPath": path, "slotLockOwnerPid": os.getpid(), "slot": slot}
+
+
+def provider(spec, project, runtime, *, repair, context, admission_context=None, workers_root=None):
+    # Inspect may execute an extension process too. Its execution protection
+    # metadata is separate from configuration, generated outputs and caches.
+    with admission.lease(project, workers_root, supplied=admission_context) as admitted:
+        return _provider(spec, project, runtime, repair=repair, context=context,
+                         admission_context=admitted, workers_root=workers_root)
+
+
+def _call_provider(spec, project, runtime, action, context, admitted):
+    name = spec["id"] + ":" + action
+    with admission.operation(project, name, supplied=admitted):
+        return invoke_provider(spec, project, runtime, action, context)
+
+
+def _provider(spec, project, runtime, *, repair, context, admission_context=None, workers_root=None):
     directory = state_directory(project) / "providers"
     cached = directory / (spec["id"] + ".json")
-    identity = managed.digest(managed.json_bytes(spec))
+    identity = provider_identity(spec)
     try:
         previous = json.loads(managed.snapshot(cached) or b"{}")
     except (ValueError, TypeError):
         previous = {}
     if isinstance(previous, dict):
-        if previous.get("identity") == identity and previous.get("runtime") == runtime and current_watch(previous.get("watch")):
+        if (previous.get("identity") == identity and previous.get("runtime") == runtime
+                and isinstance(previous.get("result"), dict)
+                and previous.get("result", {}).get("cacheable") is not False and current_watch(previous.get("watch"))):
             return {**previous["result"], "cached": True}
-    value = invoke_provider(spec, project, runtime, "inspect", context)
+    value = _call_provider(spec, project, runtime, "inspect", context, admission_context)
     if repair and value["status"] == "stale":
-        root = Path(os.environ.get("CHEF_WORKERS_HOME") or Path.home() / ".chef/workers")
-        with FileLock(str(root / "registry.lock"), "health worker barrier", timeout=5):
-            if busy(project):
+        # Slow provider work must never own the all-project worker registry.
+        # Dispatch uses this same physical-workspace lease before reserving.
+        with admission.lease(project, workers_root, supplied=admission_context):
+            if busy(project, workers_root):
                 return {**value, "status": "busy", "reason": "generated state is in use by a worker"}
-            value = invoke_provider(spec, project, runtime, "repair", context)
-    if value["status"] in ("healthy", "repaired") and repair:
+            value = _call_provider(spec, project, runtime, "repair", context, admission_context)
+    if provider_identity(spec) != identity:
+        raise ValueError("health provider execution authority changed during check")
+    if value["status"] in ("healthy", "repaired") and repair and value.get("cacheable") is not False:
         paths = value.get("watch")
         if not isinstance(paths, list) or not paths or any(not isinstance(path, str) or not os.path.isabs(path) for path in paths):
             raise ValueError("healthy provider must declare absolute watched input/output paths")
@@ -126,17 +176,28 @@ def provider(spec, project, runtime, *, repair, context):
     return value
 
 
-def busy(project):
+def busy(project, workers_root=None):
     """Read only the compact index, and only before a stale bundle is repaired."""
-    path = Path(os.environ.get("CHEF_WORKERS_HOME") or Path.home() / ".chef/workers") / "registry.json"
-    value = json.loads(managed.snapshot(path) or b'{"jobs": {}}')
-    jobs = value.get("jobs")
+    return admission.activity_busy(project) or any(_store_busy(project, root, required=required)
+               for root, required in admission.known_stores(project, workers_root).items())
+
+
+def _store_busy(project, workers_root, *, required):
+    path = Path(workers_root) / "registry.json"
+    raw = managed.snapshot(path)
+    if required and raw is None:
+        raise ValueError("bound worker registry is missing; inspect its interrupted or removed state: " + str(path))
+    value = json.loads(raw if raw is not None else b'{"jobs": {}}')
+    jobs = value.get("jobs") if isinstance(value, dict) else None
     if not isinstance(jobs, dict):
         raise ValueError("invalid worker registry during health maintenance")
     from chef.guards import mission
 
     owners = {}
     for job in jobs.values():
+        if (not isinstance(job, dict) or not isinstance(job.get("request"), dict)
+                or job.get("status") not in ("reserved", "running", "needs-inspection", "completed", "failed", "cancelled")):
+            raise ValueError("invalid worker registry job during health maintenance")
         request = job.get("request", {})
         if job.get("status") not in ("reserved", "running", "needs-inspection") or not same_path(request.get("project", ""), project):
             continue
@@ -165,13 +226,15 @@ def busy(project):
 def invoke_provider(spec, project, runtime, action, context):
     payload = {"schema": 1, "action": action, "project": os.path.abspath(project),
                "runtime": runtime, "lockContext": context}
-    result = subprocess.run(spec["command"], input=json.dumps(payload), capture_output=True,
-                            text=True, encoding="utf-8", cwd=project, timeout=spec.get("timeoutSeconds", 60))
+    command = extension_host.resolve(spec, legacy_key="command")
+    result = cli_process.run(command, json.dumps(payload), cwd=project,
+                             env=os.environ.copy(), timeout=spec.get("timeoutSeconds", 60))
     if result.returncode or len(result.stdout) > 1024 * 1024:
         raise ValueError("health provider failed: " + spec["id"] + ": " + result.stderr[-1600:])
     value = json.loads(result.stdout)
     if (not isinstance(value, dict) or value.get("schema") != 1 or value.get("project") != os.path.abspath(project)
-            or value.get("status") not in ("healthy", "repaired", "stale", "conflict", "busy", "reload-required")):
+            or value.get("status") not in ("healthy", "repaired", "stale", "conflict", "busy", "reload-required")
+            or ("cacheable" in value and type(value["cacheable"]) is not bool)):
         raise ValueError("invalid health provider response: " + spec["id"])
     return value
 
@@ -215,8 +278,9 @@ def compile_roles(adapter, project, prepared, owner_runtime, roles=None, stage="
     return outputs, projections, source_paths
 
 
-def run(project, runtime, *, adapter=None, repair=False, lock_context=None, providers=True, prepared=None,
-        materialize=True, roles=None, stage="initial", request=None):
+def run(project, runtime, *, adapter=None, repair=False, lock_context=None, admission_context=None,
+        workers_root=None, providers=True, prepared=None, materialize=True, roles=None,
+        stage="initial", request=None):
     """Repair only declared generated state; no mission markers or approvals are changed."""
     located = None
     if adapter is None:
@@ -224,6 +288,8 @@ def run(project, runtime, *, adapter=None, repair=False, lock_context=None, prov
         project = located.project
         adapter = configuration.read_adapter(located.adapter_path, runtime)
     project = os.path.abspath(project)
+    if not repair:
+        admission.check_uncertain(project)
     prepared = prepared if prepared is not None else role_settings.layers()
     result = {"schema": 1, "project": project, "runtime": runtime, "scope": "configuration",
               "executionChecked": False, "providers": [], "reloadRequired": False}
@@ -232,9 +298,11 @@ def run(project, runtime, *, adapter=None, repair=False, lock_context=None, prov
         for role in roles or bindings.ROLES:
             policy.resolve(request or {}, adapter.get("workers", {}), owner_runtime=runtime,
                            role=role, global_workers=prepared[0][1])
-    with context as held:
+    lease = admission.lease(project, workers_root, supplied=admission_context) if repair else contextlib.nullcontext(None)
+    with context as held, lease as admitted:
         for spec in provider_specs(adapter) if providers else ():
-            value = provider(spec, project, runtime, repair=repair, context=held)
+            value = provider(spec, project, runtime, repair=repair, context=held,
+                             admission_context=admitted, workers_root=workers_root)
             result["providers"].append(value)
             if value["status"] not in ("healthy", "repaired"):
                 return {**result, "status": value["status"]}
@@ -279,10 +347,22 @@ def run(project, runtime, *, adapter=None, repair=False, lock_context=None, prov
         result["checks"] = rows
         failures = [row for row in rows if row["level"] == "FAIL"]
         scope = managed.digest(managed.json_bytes([runtime, sorted(roles or bindings.ROLES), stage]))[:16]
-        generation = managed.reconcile(state_directory(project) / "generations" / scope, "chef-roles-v1", outputs,
+        generation_directory = state_directory(project) / "generations" / scope
+        replaces_existing = any(managed.snapshot(path) not in (None, desired) for path, desired in outputs.items())
+        if (repair and not failures and (replaces_existing or (generation_directory / "transaction.json").exists())
+                and busy(project, workers_root)):
+            return {**result, "status": "busy", "reason": "compiled role state is in use by a worker"}
+        generation = managed.reconcile(generation_directory, "chef-roles-v1", outputs,
                                        repair=repair and not failures, regenerate=outputs, expected=expected)
         result["generation"] = public(generation)
         result["roleDefinitions"] = projections
         result["sourceDefinitions"] = adapter.get("workers", {}).get("roleDefinitions", {})
         result["status"] = "conflict" if failures or generation["conflicts"] else generation["status"]
+        # A submitted request freezes its global preferences. Watch compiled
+        # artifacts and their definitions, not later preference edits.
+        watched = [str(path) for path in expected if path != user_config.path()]
+        watched.extend(str(path) for path in outputs)
+        for item in result["providers"]:
+            watched.extend(item.get("watch", []))
+        result["_watch"] = watch(dict.fromkeys(watched)) if watched else {}
         return result

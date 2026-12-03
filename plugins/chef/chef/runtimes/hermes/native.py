@@ -6,11 +6,13 @@ literal targets and protected-state fingerprints detect opaque state changes.
 """
 
 import hashlib
+import copy
 import json
 import os
-import signal
+import shlex
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -68,19 +70,40 @@ def policy_failure(outcome):
         raise ValueError("worker guard policy could not be fully evaluated")
 
 
+def _cleanup_steps(job, *steps):
+    """Attempt every cleanup stage and retain uncertainty across outer retries."""
+    from chef.infrastructure import cli_process
+
+    for step in steps:
+        try:
+            step()
+        except BaseException as error:
+            previous = getattr(job, "_cleanup_error", None)
+            if previous is None or (isinstance(error, cli_process.CleanupUncertain)
+                                    and not isinstance(previous, cli_process.CleanupUncertain)):
+                job._cleanup_error = error
+    error = getattr(job, "_cleanup_error", None)
+    if error is not None:
+        raise error
+
+
 class NativeJob(research.ResearchJob):
-    def __init__(self, cwd, state, active, checker, slot, role, context_path=None):
+    def __init__(self, cwd, state, active, checker, slot, role, context_path=None, settings=None):
         if role not in workers.ROLES:
             raise ValueError("unsupported Chef role")
         if Path(cwd).is_symlink():
             raise ValueError("the assigned workspace cannot be a symlink")
-        super().__init__(cwd, state, active, checker, slot)
+        super().__init__(cwd, state, active, checker, slot, settings=settings)
+        self.task_contract = copy.deepcopy(settings.get("taskContract", {})) if settings is not None else {}
+        self.task_files = copy.deepcopy(settings.get("taskScopeFiles")) if settings is not None else None
         self.role = role
         self.context_path = context_path
         self.confirmed = threading.Event()
         self.process_lock = threading.Lock()
         self.process = None
-        self.snapshot = workers.protected_state(state, active.id)
+        self._cleanup_error = None
+        self.snapshot = (copy.deepcopy(settings["missionSnapshot"]) if settings is not None and "missionSnapshot" in settings
+                         else workers.protected_state(state, active.id))
 
     def check(self):
         super().check()
@@ -110,6 +133,13 @@ class NativeJob(research.ResearchJob):
             raise ValueError("this path is unavailable to the worker")
         if writable and any(part.casefold() in (".hermes", ".claude", ".codex", ".grok", ".chef", ".han") for part in parts):
             raise ValueError("worker configuration writes are unavailable")
+        if writable and self.task_contract:
+            from chef.roles.contracts import contains_path
+
+            if not contains_path(self.task_contract, "/".join(parts)):
+                raise ValueError("worker write is outside the selected task contract")
+        if writable and self.task_files is not None and "/".join(parts) not in self.task_files:
+            raise ValueError("worker write is outside the exact task assignment files")
         return parts
 
     def payload(self, tool, inputs, task_id):
@@ -123,7 +153,8 @@ class NativeJob(research.ResearchJob):
             self.slot.check_command(inputs["command"])
         payload = self.payload(tool, inputs, task_id)
         data = {"guard": self.checker, "cwd": str(self.cwd), "state": str(self.state),
-                "session": self.active.session, "mission": self.active.id, "role": self.role, "backend": "hermes"}
+                "session": self.active.session, "mission": self.active.id, "role": self.role, "backend": "hermes",
+                "readOnlySources": dict(self.sources.files)}
         worker_payload = {**payload, "han_hermes_worker": data}
         denied = workers.worker_denial(worker_payload)
         if denied:
@@ -296,11 +327,44 @@ class NativeJob(research.ResearchJob):
         # Disk-backed capture bounds memory even for a noisy compiler. The
         # polling loop also caps the files and observes cancellation/ownership.
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            from chef.infrastructure import cli_containment, cli_process
+
             with self.process_lock:
                 self.check()
-                process = subprocess.Popen(["/bin/sh", "-c", command], cwd=self.cwd, env=child_env(str(self.cwd)),
-                                           stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True)
-                self.process = process
+                container, process, aborted = None, None, False
+                try:
+                    with cli_containment.spawning(child_env(str(self.cwd))) as (container, environment, commit, abort):
+                        try:
+                            process = subprocess.Popen(["/bin/sh", "-c", command], cwd=self.cwd, env=environment,
+                                stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True)
+                        except OSError:
+                            abort()
+                            aborted = True
+                            raise
+                        process._chef_container = container
+                        self.process = process
+                        commit(process.pid)
+                except BaseException as error:
+                    if aborted:
+                        container.discard()
+                        raise
+                    if container is None:
+                        raise
+                    details = {"pid": process.pid if process is not None else 0, "platform": "posix",
+                               "complete": False, "container": container.reference()}
+                    if process is not None:
+                        details.update(pgid=process.pid, rootStart=cli_process._process_start(process))
+                        try:
+                            cli_containment.signal_groups([{"state": "running", "pid": process.pid,
+                                "pgid": process.pid, "rootStart": details["rootStart"]}], cli_process._group_cleanup_confirmed)
+                            process.wait(timeout=1)
+                        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                            pass
+
+                    def unconfirmed_spawn():
+                        raise cli_process.CleanupUncertain("native worker spawn registration is unconfirmed", details) from error
+
+                    _cleanup_steps(self, unconfirmed_spawn)
             try:
                 while True:
                     self.check()
@@ -309,14 +373,12 @@ class NativeJob(research.ResearchJob):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise ValueError("worker command timed out")
-                    try:
-                        process.wait(timeout=min(.1, remaining))
+                    if not cli_process._running_without_reaping(process):
                         break
-                    except subprocess.TimeoutExpired:
-                        pass
+                    time.sleep(min(.1, remaining))
             finally:
-                self.stop_process(process)
                 with self.process_lock:
+                    _cleanup_steps(self, lambda: self.stop_process(process))
                     self.process = None
                 # Opaque commands must never leave protected mutations accepted.
                 self.check()
@@ -329,17 +391,36 @@ class NativeJob(research.ResearchJob):
 
     @staticmethod
     def stop_process(process):
+        from chef.infrastructure import cli_containment, cli_process
+
+        if getattr(process, "_chef_stopped", False):
+            return
+        details = {"pid": process.pid, "pgid": process.pid, "platform": "posix", "complete": False}
+        container = getattr(process, "_chef_container", None)
+        if container is None:
+            raise cli_process.CleanupUncertain("native worker owned invocation is unavailable", details)
+        details["container"] = container.reference()
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait(timeout=5)
+            records = container.begin_close()
+            details["ownedPids"] = sorted(record["pid"] for record in records if "pid" in record)
+            cli_containment.signal_groups(records, cli_process._group_cleanup_confirmed)
+            process.wait(timeout=5)
+            deadline = time.monotonic() + 5
+            while not cli_process.cleanup_confirmed(details):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("native worker process cleanup deadline expired")
+                time.sleep(0.01)
+            container.complete()
+            container.discard()
+            process._chef_stopped = True
+        except Exception as error:
+            raise cli_process.CleanupUncertain("native worker process cleanup is unconfirmed", details) from error
 
     def revoke(self):
         self.revoked.set()
         with self.process_lock:
             if self.process is not None:
-                self.stop_process(self.process)
+                _cleanup_steps(self, lambda: self.stop_process(self.process))
 
     def drain(self):
         with self.lock:
@@ -358,21 +439,25 @@ class NativeWorkers(research.ResearchWorkers):
             raise ValueError("native Hermes workers require macOS or Linux filesystem/process capabilities")
 
     @contextmanager
-    def assignment(self, role, cwd, state, active, checker, slot, config=None):
+    def assignment(self, role, cwd, state, active, checker, slot, config=None, settings=None):
         self.check_tool_execution()
         with tempfile.TemporaryDirectory(prefix="chef-native-worker-") as directory:
             context = Path(directory) / "context.json"
-            job = NativeJob(cwd, state, active, checker, slot, role, context)
+            job = NativeJob(cwd, state, active, checker, slot, role, context, settings=settings)
             context.write_text(json.dumps({"schema": 1, "pid": os.getpid(), "session": active.session,
                 "cwd": str(job.cwd), "state": str(job.state), "mission": active.id, "role": role,
                 "backend": "hermes", "guard": checker, "digest": implementation_digest()}), encoding="utf-8")
             context.chmod(0o600)
-            try:
-                job.check()
-                yield job
-            finally:
-                job.revoke()
-                job.drain()
+            from chef.workers import admission
+
+            with admission.activity(cwd, "hermes-native:" + role,
+                                    owner={"runtime": "hermes", "session": active.session, "mission": active.id}) as activity:
+                try:
+                    job.check()
+                    yield job
+                finally:
+                    _cleanup_steps(job, job.revoke, job.drain)
+                    activity.confirm_stopped()
 
     def started(self, **kwargs):
         with self.lock:
@@ -388,10 +473,12 @@ class NativeWorkers(research.ResearchWorkers):
         with self.lock:
             job = self.children.get(child_session_id)
         if job and job.active.session == parent_session_id:
-            job.revoke()
-            with self.lock:
-                self.children.pop(child_session_id, None)
-                self.retired.add(child_session_id)
+            def retire():
+                with self.lock:
+                    self.children.pop(child_session_id, None)
+                    self.retired.add(child_session_id)
+
+            _cleanup_steps(job, job.revoke, retire)
 
     def tool(self, tool, args, session_id="", task_id="", **_):
         with self.lock:
@@ -403,13 +490,14 @@ class NativeWorkers(research.ResearchWorkers):
         except (OSError, ValueError, UsageError, subprocess.SubprocessError) as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=True)
 
-    def run(self, role, prompt, timeout, cwd, state, active, checker, slot, config=None):
+    def run(self, role, prompt, timeout, cwd, state, active, checker, slot, config=None, settings=None):
         self.check_available()
         from chef.runtimes.hermes.contracts import native_routing, role_contract, settings_for
 
         config = native_routing(config)
-        config, instructions = role_contract(settings_for(cwd), cwd, role, config)
-        with self.assignment(role, cwd, state, active, checker, slot) as job:
+        settings = copy.deepcopy(settings_for(cwd) if settings is None else settings)
+        config, instructions = role_contract(settings, cwd, role, config)
+        with self.assignment(role, cwd, state, active, checker, slot, settings=settings) as job:
             call = uuid.uuid4().hex
             goal = f"Chef {role} assignment {call}\n{prompt}"
             toolsets = [READ_TOOLSET] + ([WRITE_TOOLSET] if role in DEVELOPERS else [])
@@ -423,6 +511,27 @@ class NativeWorkers(research.ResearchWorkers):
                        "commands run at its root. Do not delegate, change mission state/ownership or configuration. "
                        "Return observed evidence and unverified work. Assigned workspace: " + str(job.cwd)
                        + ("\nProject role instructions:\n" + instructions if instructions else ""))
+            if "taskScopeFiles" in settings:
+                context += "\nBound task assignment: " + json.dumps({key: settings.get(key) for key in
+                    ("taskKind", "actualRole", "taskScopeFiles")}, ensure_ascii=False)
+            context += "\nOwned mission selectors: " + json.dumps({"project": str(job.cwd), "runtime": active.runtime,
+                                                                      "mission": active.id}, ensure_ascii=False)
+            if role not in workers.READ_ONLY:
+                from chef.workers.verification import UNIFIED, control_read
+
+                arguments = ["mission", "context", "--project", str(job.cwd), "--runtime", active.runtime,
+                             "--mission", active.id]
+                scope = {"cwd": str(job.cwd), "owner": {"runtime": active.runtime, "mission": active.id,
+                         "state": str(job.state)}, "readOperations": {"sources": dict(job.sources.files)}}
+                if not control_read(str(UNIFIED), arguments, scope, cwd=str(job.cwd)):
+                    raise ValueError("the owned mission query example does not satisfy its worker scope")
+                context += "\nOwned mission query: " + shlex.join([sys.executable, str(UNIFIED), *arguments])
+                context += "\nUse this as one literal chef_worker_shell command; retain all three owner selectors."
+            if job.sources.files:
+                context += ("\nRegistered external read-only references (path/SHA-256): "
+                            + json.dumps(job.sources.files, ensure_ascii=False)
+                            + "\nRead these with chef_worker_read operation=read and their exact absolute path. "
+                              "The source hash is checked on every read; do not copy or modify these references.")
             with self.lock:
                 self.pending[goal] = job
             handle = None
@@ -453,17 +562,18 @@ class NativeWorkers(research.ResearchWorkers):
                     "error": research.field(result, "error_message") or "", "model": research.field(handle, "model"),
                     "provider": research.field(handle, "provider")}
             finally:
-                job.revoke()
-                try:
+                def cancel():
                     if handle is not None and not completed:
                         self.lifecycle.cancel(handle, reason="Chef assignment ended before completion")
-                finally:
-                    job.drain()
+
+                def retire():
                     with self.lock:
                         self.pending.pop(goal, None)
                         self.children.pop(job.child_session, None)
                         if job.child_session:
                             self.retired.add(job.child_session)
+
+                _cleanup_steps(job, job.revoke, cancel, job.drain, retire)
     def __init__(self, lifecycle):
         super().__init__(lifecycle)
         self.retired = set()

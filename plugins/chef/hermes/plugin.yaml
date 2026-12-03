@@ -1,5 +1,5 @@
 name: chef
-version: 0.13.2
+version: 0.14.0
 description: Chef missions and guarded current-session execution for Hermes on macOS and Linux
 kind: standalone
 provides_tools:

@@ -1093,9 +1093,9 @@ def main(runtime=""):
             from chef.runtimes.hermes.workers import acknowledge_guard
             acknowledge_guard(payload, outcome.deny)
     except GuardOff as e:
-        outcome = Outcome(deny=f"Codex 워커 가드 확인 실패: {e}") if os.environ.get("CHEF_HERMES_WORKER") or os.environ.get("CHEF_WORKER_CONTEXT") else Outcome(messages=[f"미션 가드 꺼짐: {e}"])
+        outcome = Outcome(deny=f"Chef 워커 가드 확인 실패: {e}") if os.environ.get("CHEF_HERMES_WORKER") or os.environ.get("CHEF_WORKER_CONTEXT") else Outcome(messages=[f"미션 가드 꺼짐: {e}"])
     except Exception as e:  # 가드 오류로 도구를 막지 않음
-        outcome = Outcome(deny=f"Codex 워커 가드 확인 실패: {e}") if os.environ.get("CHEF_HERMES_WORKER") or os.environ.get("CHEF_WORKER_CONTEXT") else Outcome(messages=[f"미션 가드 꺼짐: 내부 오류 ({e})"])
+        outcome = Outcome(deny=f"Chef 워커 가드 확인 실패: {e}") if os.environ.get("CHEF_HERMES_WORKER") or os.environ.get("CHEF_WORKER_CONTEXT") else Outcome(messages=[f"미션 가드 꺼짐: 내부 오류 ({e})"])
     output = render_output(outcome)
     if output:
         sys.stdout.write(json.dumps(output, ensure_ascii=True))

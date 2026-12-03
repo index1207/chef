@@ -68,7 +68,8 @@ Hermes는 macOS·Linux의 로컬 terminal backend에서 `chef_slot`으로 현재
 
 `python <plugin-root>/chef_cli.py health --runtime codex --project <폴더> --repair`로 선언된 생성물을 점검·복구합니다.
 슬롯은 `slots health --all --repair`로 일괄 점검합니다. 미션 진입·재개·파견도 같은 검사를 자동 실행하며,
-프로젝트 확장이 없는 일반 설치에서도 동작합니다. [HealthCheck 계약](docs/architecture.md#설정-healthcheck)
+프로젝트 확장이 없는 일반 설치에서도 동작합니다. 슬롯 조정·복구·명령 권한 검사는 Chef가 소유하고,
+프로젝트 확장은 환경 입력과 추가 정책을 선언합니다. [HealthCheck 계약](docs/architecture.md#설정-healthcheck)
 
 ## 문서
 

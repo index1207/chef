@@ -81,3 +81,16 @@ def verify_mission(root, folder):
     code = mission_state.main(["verify", "M1", "--plan", str(root / "plan.json")])
     latest = json.loads((folder / "verification/M1.latest.json").read_text(encoding="utf-8"))
     return code, Path(latest["receipt"])
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def scenario(contract, row):
+    """Keep a contract row ID on every failure in an explicit scenario table."""
+    try:
+        yield
+    except Exception as error:
+        error.add_note(f"contract={contract}; scenario={row!r}")
+        raise
