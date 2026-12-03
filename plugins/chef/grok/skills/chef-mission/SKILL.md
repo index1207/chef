@@ -9,13 +9,13 @@ description: "Grok CLI에서 작업을 단계와 마일스톤으로 나눠 조�
 
 `<plugin-root>`는 이 `SKILL.md`가 든 폴더에서 세 단계 위인 플러그인 폴더다. 그곳에 `.grok-plugin/plugin.json`이 있는지 확인한다.
 경로를 모르면 Grok CLI의 `grok inspect --json`에서 활성 `chef`의 `path`를 읽는다.
-공통 절차의 `chef …`는 `python "<plugin-root>/chef_cli.py" …`로 실행한다. 프로젝트 명령에는 `--runtime grok`를 붙인다.
+공통 절차의 `chef …`는 `python "<plugin-root>/chef_cli.py" …`로 실행한다. 프로젝트 명령에는 `--runtime grok`를 붙인다. `dispatch`는 호스트 훅이 런타임·세션을 전달하므로 이 옵션을 붙이지 않는다.
 
 ## Grok 실행 계약
 
 공통 참조 정본은 `<plugin-root>/skills/mission/references/`다.
 
-- 역할을 파견하기 전에 항상 [공통 워커 계약](../../../skills/mission/references/cross-runtime-workers.md)의 dispatcher를 호출한다. `native: true`이면 현재 Grok native 역할 도구를 쓰고, Claude나 Codex가 선택되면 Grok 역할을 추가로 띄우지 않는다. 아래 Grok 모델·역할 계약은 Grok이 선택된 native 파견에만 적용한다.
+- 현재 호스트의 native 역할 도구를 바로 호출하거나 `chef dispatch <단위> --role <역할>`을 쓴다. native 도구의 선접수·native-result 후등록, 파견용 요청·결과 JSON 작성, 세션·요청 ID와 도구 목록 조합을 요구하지 않는다. 자동 서비스·계정 선택과 외부 실행·수집은 짧은 dispatch 안에서 처리한다. [공통 파견 계약](../../../skills/mission/references/cross-runtime-workers.md)을 따른다.
 
 - 어댑터 검색은 `.grok/orchestrator` → `.claude/orchestrator` → `.codex/orchestrator` → `HAN_ADAPTERS_DIR` → 저장소 `adapters`다. 검색·병합의 정본은 [공통 어댑터 계약](../../../skills/mission/references/adapter-schema.md)의 Grok 절과 `--runtime grok` 실행 결과다.
   `adapter → adapter.runtimes.grok → local → local.runtimes.grok` 순으로 적용한다. 잘못 설정된 경로를 다른 어댑터로 우회하지 않는다.
@@ -27,7 +27,7 @@ description: "Grok CLI에서 작업을 단계와 마일스톤으로 나눠 조�
   어댑터의 프로젝트 스킬은 실제 설치 파일과 도구를 읽고 적용한다. 필요한 스킬·Unity 연결이 없으면 해당 단계를 미확인으로 남긴다.
   Claude JSONL 전용 사용량 집계기는 Grok 로그에 적용하지 않는다. 실제 모델·effort 증거와 미확인 한계만 기록한다.
 
-공통 CLI 호출에 `--runtime grok`를 쓴다.
+공통 CLI 호출에 `--runtime grok`를 쓴다. `dispatch`는 제외한다.
 
 ## 실행 경로
 

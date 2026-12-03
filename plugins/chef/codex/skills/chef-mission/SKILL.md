@@ -8,11 +8,11 @@ description: Codex CLI에서 작업을 단계와 마일스톤으로 나눠 조�
 실행 전에 [공통 절차](../../../shared/skills/mission.md) 전체를 읽는다. 공통 단계·승인 범위·독립성·증거 요구는 그 문서 한곳에서 관리한다. 이 파일은 런타임 실행 차이만 정한다.
 
 `<plugin-root>`는 이 SKILL.md에서 세 단계 위인 플러그인 폴더다. 실제 절대 경로를 확인한다.
-공통 절차의 `chef …`는 `python "<plugin-root>/chef_cli.py" …`로 실행한다. 프로젝트 명령에는 `--runtime codex`를 붙인다.
+공통 절차의 `chef …`는 `python "<plugin-root>/chef_cli.py" …`로 실행한다. 프로젝트 명령에는 `--runtime codex`를 붙인다. `dispatch`는 호스트 훅이 런타임·세션을 전달하므로 이 옵션을 붙이지 않는다.
 
 ## Codex 실행 계약
 
-- 역할을 파견하기 전에 항상 [공통 워커 계약](../../../skills/mission/references/cross-runtime-workers.md)의 dispatcher를 호출한다. `native: true`이면 현재 Codex의 native subagent 도구를 쓰고, Claude나 Grok이 선택되면 Codex subagent를 추가로 띄우지 않는다. 아래 Codex 역할·모델 정책은 Codex가 선택된 native 파견에만 적용한다.
+- 현재 호스트의 native 역할 도구를 바로 호출하거나 `chef dispatch <단위> --role <역할>`을 쓴다. native 도구의 선접수·native-result 후등록, 파견용 요청·결과 JSON 작성, 세션·요청 ID와 도구 목록 조합을 요구하지 않는다. 자동 서비스·계정 선택과 외부 실행·수집은 짧은 dispatch 안에서 처리한다. [공통 파견 계약](../../../skills/mission/references/cross-runtime-workers.md)을 따른다.
 
 - `references/codex-roles.md`를 읽고 사용 가능한 서브에이전트 도구로 역할별 생성·결과 수집·후속 지시를 한다.
   등록되지 않은 역할 이름을 도구에 넘기지 않는다. Codex가 해당 역할을 제공하지 않으면 후보에서 빠지며 다른 런타임을 임의 지정하지 않는다. research와 심층 review는 부모 설정을 상속한다.
@@ -27,7 +27,7 @@ description: Codex CLI에서 작업을 단계와 마일스톤으로 나눠 조�
 - 프로젝트의 AGENTS.md와 실제 설치된 Codex 스킬을 우선 확인한다. Claude용 도구 이름·스킬이
   그대로 있다고 가정하지 않는다. 필요한 PoC·리뷰·Unity MCP가 없으면 해당 단계를 미확인으로 보고하고 멈춘다.
 
-공통 CLI 호출에 `--runtime codex`를 쓴다.
+공통 CLI 호출에 `--runtime codex`를 쓴다. `dispatch`는 제외한다.
 
 ## 실행 경로와 검증 범위
 

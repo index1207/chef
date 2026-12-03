@@ -13,13 +13,13 @@ python "<plugin-root>/chef_cli.py" context --runtime <claude|codex|grok|hermes> 
 
 버전이 다른 번들을 병행할 때는 미션마다 같은 버전의 CLI·훅·역할을 사용한다. 기존 워커 결과를 먼저 수집한 뒤 전환한다. 새 `schema-table`로 발행한 질문은 그 형식을 지원하는 번들의 CLI와 대시보드에서 연다.
 
-## 워커·리뷰
+## 파견·결과 수집
 
-`worker run <단위> --role <역할> --session <현재 세션 ID> --request-id <작업 ID>`로 실행하면 Chef가 현재 ACTIVE와 저장된 브리프를 사용해 워커를 실행하고 결과를 수집한다. 선택된 서비스가 현재 세션과 같아도 별도 CLI 프로세스로 실행한다. `--wait-seconds <초>`로 결과를 기다리거나 작업 키로 `worker wait`을 호출한다. 동일한 파견을 재시도할 때는 같은 작업 ID를 쓴다.
+기존 Agent·서브에이전트 도구를 바로 쓰거나 `chef dispatch <단위> --role <역할>`을 호출한다. `dispatch`에는 런타임·세션·요청 ID나 JSON을 넘기지 않는다. 신뢰한 Chef PreToolUse 훅이 실제 호출자를 확인하고, 실행 CLI가 소유권을 다시 확인한 뒤 저장된 브리프를 사용한다. 등록되지 않은 훅을 수동 요청 파일로 대신하지 않는다.
 
-단위 기반 리뷰 파견은 그 단위의 최신 통과 검증에 묶인다. `worker run --record-review`는 독립 리뷰의 보고서와 지적 JSON까지 Chef가 기록한다. 좁은 확인의 `--role reviewer-small --close-low`는 검증된 수정 diff와 직전 Low 지적을 워커에 전달하고, 모든 지적이 정확한 기존 ID로 해소됐을 때 닫는다. `review-open <단위>`로 열린 지적을 확인한다. 수동 리뷰 입력과 지적 형식은 [검증 계약](verification-workflow.md)을 따른다.
+같은 명령을 다시 호출하면 기존 작업을 조회·수집하며 재실행하지 않는다. `--wait 30`으로 최대 60초까지 기다릴 수 있고 `--status`·`--cancel`도 단위·역할로 동작한다. 작업 지시가 바뀌었거나 새 시도가 필요하면 종료된 작업에만 `--retry`를 쓴다. `needs-inspection`은 부분 변경을 확인한 뒤 같은 단위·역할의 `--reconcile`로 닫고 `--retry`로 새 시도를 요청한다. 검사 근거와 내부 ID는 Chef가 기록한다. 자동 계정·서비스 선택은 기존 정책을 따르며 외부 CLI로 실행한다. 현재 호스트 전용 역할·MCP가 필요하면 기존 native 도구를 쓴다.
 
-현재 세션에만 등록된 역할이나 도구가 필요하면 `worker dispatch`와 `native-result`를 사용한다. `--file`, `--input-path`, 추가 지시는 필요한 경우에 지정하고 예외 범위는 [파견 계약](cross-runtime-workers.md)의 `--request - --stored-brief`에서 명시한다.
+독립 리뷰 dispatch는 최신 통과 검증에 묶이며 결과 기록도 Chef가 처리한다. native 결과는 호스트 도구에서 받고 기존 검증·리뷰 계약에 따라 판단한다. `worker.py`의 기존 명령은 이미 접수한 작업과 기존 자동화의 호환 API이며 코디네이터의 파견 절차로 사용하지 않는다. [역할·모드·복구 계약](cross-runtime-workers.md)
 
 ## 검증 계획
 

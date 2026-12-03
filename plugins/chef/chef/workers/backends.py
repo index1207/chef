@@ -140,6 +140,14 @@ def role_config(runtime, role, settings=None):
     config["instructions"] += ("\nYou are a leaf Chef role worker. Read AGENTS.md, CLAUDE.md and the exact "
         "references in your assigned brief. Preserve other changes. Return observed evidence and unverified "
         "scope. Do not delegate, change mission or approval state, submit, push, or broaden assigned files.")
+    if role in context.READ_ONLY:
+        config["instructions"] += (
+            "\nRead-only execution: use the host's Read/Grep/Glob tools when available. "
+            "For shell reads use literal rg, cat, Get-Content, Get-ChildItem, Select-String or git queries. "
+            "Perforce queries (info, where, fstat, opened, diff, diff2, describe, print, changes, files, "
+            "have, ignores, filelog, annotate, dirs) are allowed subject to project policy; print -o is forbidden. "
+            "Do not read through python -c, interpreter scripts, shell substitutions, redirection or write pipelines. "
+            "If a required operation is denied, report the exact command and reason without retrying a wrapper.")
     return config
 
 

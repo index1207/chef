@@ -18,6 +18,7 @@ STATE_GROUPS = (
     "complete", "brief", "handoff", "schema", "transcripts",
 )
 GROUPS = {
+    "dispatch": "chef.workers.dispatch",
     "slots": "chef.slots.commands",
     "dashboard": "chef.dashboard.server",
     "doctor": "chef.cli.doctor",

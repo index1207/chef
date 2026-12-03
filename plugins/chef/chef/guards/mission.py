@@ -829,7 +829,7 @@ def execution_write_reason(payload):
     return ""
 
 
-def decide(payload, *, marker_mode="", marker_locked=False, marker_snapshot=None):
+def _decide(payload, *, marker_mode="", marker_locked=False, marker_snapshot=None):
     try:
         payload = normalize_shared_payload(payload)
     except SharedAllowOnceError as error:
@@ -1039,6 +1039,27 @@ def decide(payload, *, marker_mode="", marker_locked=False, marker_snapshot=None
             outcome.deny = f"{verdict.reason} (가드 상태 확인 실패라 허용 안 함: {type(e).__name__}: {e})"
     elif problems:
         report_problems_while_active(state_dir, problems, outcome)
+    return outcome
+
+
+def decide(payload, **options):
+    outcome = _decide(payload, **options)
+    if not outcome.deny:
+        from chef.workers import dispatch
+        from chef.infrastructure.errors import UsageError
+        from chef.mission.contracts import StateError
+        from chef.verification.contracts import VerificationError
+
+        tool = payload.get("tool_name")
+        inputs = payload.get("tool_input")
+        command = inputs.get("command") if isinstance(inputs, dict) else None
+        if tool in GUARDED_TOOLS and isinstance(command, str):
+            try:
+                argv = dispatch.invocation(command, tool)
+                if argv is not None:
+                    dispatch.prepare(payload, argv)
+            except (ValueError, OSError, GuardOff, AdapterNotFound, RuntimeError, UsageError, StateError, VerificationError) as error:
+                outcome.deny = f"Chef dispatch rejected: {error}"
     return outcome
 
 

@@ -47,7 +47,29 @@ def read_fragment(fragment):
     if name == "git":
         return (bool(args) and args[0] in ("status", "diff", "show", "log", "rev-parse", "ls-files", "ls-tree")
                 and not any(value.split("=", 1)[0] in ("--output", "--ext-diff", "--exec", "--config-env") for value in args))
+    if name == "p4":
+        return p4_readonly(args)
     return False
+
+
+def p4_readonly(args):
+    """Bounded VCS queries, excluding output files and connection-side logging."""
+    args = list(args)
+    while args and args[0].startswith("-"):
+        option = args.pop(0)
+        if option in ("-ztag", "-s", "-I"):
+            continue
+        if option in ("-c", "-d", "-p", "-u", "-C", "-H", "-F") and args:
+            args.pop(0)
+            continue
+        return False
+    if not args:
+        return False
+    command, rest = args[0], args[1:]
+    if command not in ("info", "where", "fstat", "opened", "diff", "diff2", "describe", "print",
+                       "changes", "files", "have", "ignores", "filelog", "annotate", "dirs"):
+        return False
+    return command != "print" or not any(value.startswith("-o") for value in rest)
 
 
 def control_invocation(command, tool="Bash"):

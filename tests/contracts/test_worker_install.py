@@ -18,6 +18,10 @@ def test_worker_contract_is_available_in_copied_install(tmp_path):
                             cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert result.returncode == 0, result.stderr
     assert "native-result" in result.stdout and "reconcile" in result.stdout
+    compact = subprocess.run([sys.executable, str(installed / "chef_cli.py"), "dispatch", "--help"],
+                             cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert compact.returncode == 0 and "--role" in compact.stdout
+    assert not any(flag in compact.stdout for flag in ("--session", "--request-id", "--request", "--host-tool"))
     home = tmp_path / "user home"
     (home / ".chef").mkdir(parents=True)
     (home / ".chef/config.json").write_text(json.dumps({"workers": {

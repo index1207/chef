@@ -1,19 +1,10 @@
-# Claude·Codex·Grok 역할 워커
+# Claude·Codex·Grok 역할 파견
 
-Claude Code·Codex CLI·Grok CLI의 미션 코디네이터는 역할을 직접 배정하지 않고 공통 워커 라우터로 파견한다. 라우터는 사용할 수 있는 CLI·인증, 역할과 필요한 도구를 먼저 확인한다. 수정 후속 작업은 이전 작업의 안정적인 job key를 `previous`로 넘긴다. 유효한 세션 ID와 같은 역할 설정이 남아 있으면 그 런타임의 세션을 이어가고, 독립 리뷰는 새 맥락에서 시작한다. 동일 역할·조건으로 후보마다 독립 검증된 표본이 5개 이상 있고 성공률이 20%p 이상 높거나 재작업률이 작업당 0.5회 이상 낮을 때만 품질을 선택에 반영한다. 품질 기록은 미션 완료·최신 검증·독립 리뷰·결과 파일 해시가 모두 유효하고, 실제 관찰 모델·effort도 선택된 값과 일치해야 한다. 그 밖에는 진행 중인 작업이 적은 런타임을 우선하고, 동률이면 순환 선택한다.
+현재 호스트의 native Agent·서브에이전트 도구를 직접 호출하거나 `chef dispatch <단위> --role <역할>`을 쓴다. native 호출에는 Chef 선접수나 결과 후등록이 없다. 파견·결과용 JSON과 세션·요청 ID·도구 목록·job key·token은 코디네이터가 조립하지 않는다.
 
-`worker run`은 선택된 서비스의 CLI를 내부 감독 프로세스에서 실행하고 결과를 보관한다. 같은 서비스를 선택했을 때도 해당 서비스의 CLI와 로그인, 설정된 역할 정의가 필요하다. 현재 세션 전용 역할 도구가 필요한 작업은 `worker dispatch`로 파견한다. `dispatch`가 현재 서비스에서 `native: true`를 반환하면 호스트 역할 도구로 실행한다. Windows·macOS·Linux에서 같은 Python CLI를 쓴다. 역할·도구·인증 조건을 충족하는 서비스만 후보가 된다.
+`dispatch`는 저장된 단위 브리프와 실제 호스트 훅 문맥으로 요청을 구성한다. 자동 서비스·계정·모델 선택, 외부 CLI 감독 실행과 결과 수집을 처리한다. 같은 명령을 다시 호출해 기존 결과를 수집하며, 역할·지시를 바꾼 새 시도는 종료된 작업에 `--retry`를 붙인다. 독립 리뷰는 새 맥락과 최신 검증에 묶이고 결과 기록도 자동 처리한다. 현재 호스트 전용 역할·MCP가 필요하면 native 도구를 사용한다. 같은 작업을 두 경로에 중복 파견하지 않는다.
 
-외부 런타임에서 작업 전 probe 중 서비스 rate limit을 명확히 받으면 파일 변경이 없고 자식 프로세스가 정리된 경우에만 다른 eligible runtime으로 자동 전환한다. 한 요청에서 후보 런타임을 각각 한 번 시도한다. 짧은 로컬 재시도 backoff는 60초에서 최대 900초이며, 이는 서비스의 quota reset 시간을 뜻하지 않는다. 실행 중 오류, 불확실한 실패 또는 파일 변경이 있으면 자동으로 다른 런타임에 넘기지 않는다. 자동 전환의 목적지는 현재 세션일 수도 있다.
-
-외부 Grok 워커는 `Read`·`Grep`·`Glob`만 받고 shell·MCP·직접 파일쓰기 도구를 받지 않는다. 구현 후보에는 논리적 `Write`·`Edit`·`Delete` 역량이 있지만, Grok은 이를 도구로 실행하지 않고 사전 해시가 포함된 변경 JSON을 반환한다. `content: null`은 기존 파일 삭제이며 이름 변경은 허용 범위 안의 삭제·생성 두 항목으로 표현한다. Chef는 모든 변경의 경로·사전 해시·쓰기 권한·미션 가드를 확인하고, 적용 직전에도 파일 해시와 소유권을 다시 확인한 뒤 원자적으로 기록한다. 바이너리 변경은 지원하지 않는다. 적용 도중 쓰기가 실패하면 일부 파일만 바뀔 수 있으므로 완료로 처리하지 말고 저널과 현재 파일을 확인한다. 이 절차도 OS sandbox를 대신하지 않는다.
-
-| 작업 상황 | 선택 동작 |
-| --- | --- |
-| Claude 미션의 구현 뒤 같은 단위를 수정 | 이전 job key가 유효하면 같은 런타임 세션을 이어간다. 역할 정책이 바뀌었거나 세션 증거가 없으면 새 후보 선택으로 돌아간다 |
-| 독립 리뷰 | `independent: true`로 이전 세션을 쓰지 않는다. 검증된 품질 차이가 충분할 때 반영하고, 아니면 진행 중 작업량과 순환 순서로 고른다 |
-| 단위 검증에 현재 호스트 전용 MCP 필요 | 그 도구가 관찰된 native 런타임만 후보가 된다. native 역할도 등록되어 있지 않으면 작업을 맡기지 않고 미완료로 보고한다 |
-| 외부 Grok에 코드 변경 파견 | 요구 도구의 논리적 `Write`·`Edit` 역량을 확인한다. Grok은 제안 JSON을 만들고 Chef가 지정 경로·사전 해시를 검증해 적용한다. Shell 검증은 맡기지 않는다 |
+작업 전 인증·rate limit 실패는 변경과 남은 자식 프로세스가 없을 때만 기존 정책으로 다른 허용 계정·서비스를 선택한다. 실행 중 실패·부분 변경·needs-inspection은 자동 재실행하지 않는다. 실제 서비스 한도·잔여 크레딧·과금은 추측하지 않는다. Windows·macOS·Linux에서 같은 CLI를 사용한다.
 
 ## 자동 배정 켜기·끄기
 
@@ -23,7 +14,7 @@ Claude Code·Codex CLI·Grok CLI의 미션 코디네이터는 역할을 직접 �
 | `native` | 파견 요청을 만든 현재 서비스만 사용. Claude 세션이면 Claude만 사용 |
 | `claude` / `codex` / `grok` | 지정한 서비스만 사용. 현재 세션과 다르면 해당 CLI로 실행 |
 
-`worker run`에서 `native`는 현재 서비스로만 후보를 제한한다. 실행은 그 서비스의 CLI를 사용한다. 필수 도구가 현재 세션에만 있다면 `worker dispatch`에 실제 역할과 도구를 지정한다.
+`dispatch --mode native`는 현재 서비스의 CLI로 후보를 제한한다. 현재 호스트의 native 도구를 쓰려면 그 도구를 직접 호출한다. `dispatch`가 호스트 도구를 실행하는 척하거나 수동 handoff를 요구하지 않는다.
 
 사용자가 “이번 미션은 Claude만”, “자동 배정 꺼”, “다시 자동 배정 켜”라고 하면 코디네이터는 각각 `claude`, `native`, `auto`로 해석하고 적용 모드를 짧게 알린다. 해당 미션의 이후 **모든 역할 요청**에 `mode`를 전달하며 수정·검증·리뷰에도 유지한다. 이어받을 때에는 미션 기록과 대화에 남긴 사용자 선택을 먼저 확인한다. 모델 이름을 물을 필요는 없다. 현재 서비스만 쓰는 모드에서도 구현과 독립 리뷰의 맥락 분리는 유지한다. 이 옵션은 미션 역할 파견에 적용하며 현재 코디네이터 자체의 서비스를 바꾸지는 않는다. 미션 없는 직접 작업은 기존 절차를 따른다.
 
@@ -130,100 +121,26 @@ Claude·Codex·Grok 모두 런타임 하나에 여러 계정 프로필을 등록
 재개하지 않고 새 우선순위를 따른다. 우선 계정이 회복되면 다음 새 작업부터 다시 우선한다.
 접수한 작업의 프로필·우선순위·허용 범위는 전역 설정을 바꿔도 바뀌지 않는다.
 
-`dispatch`의 native 실행은 현재 호스트와 런타임·로그인 공간이 모두 일치할 때만 사용한다. 같은 Claude끼리라도
-프로필이 다르면 별도 CLI로 실행한다. `mode: native`는 등록 계정 중 현재 호스트의 로그인 공간만 허용한다.
-`worker run`은 이 계정의 CLI를 감독 실행한다. 응답 `route.profile`, `route.priority`, `route.reason`,
-`allowedProfiles`로 실제 선택을 확인하며, 상위 계층을 건너뛰면 `route.higherPriorityUnavailable`에 사유를 남긴다.
+짧은 `dispatch`는 선택된 계정의 CLI를 감독 실행한다. `--mode native`는 현재 호스트와 같은 서비스·로그인 공간으로 후보를 제한하며 호스트 Agent 도구를 호출한다는 뜻은 아니다. 실제 native 역할 도구는 호스트에서 직접 호출한다. 결과의 `worker.runtime`·`worker.profile`·`worker.reason`과 상세 기록으로 선택을 확인한다.
 Hermes native의 기존 backend 설정은 이 공통 워커 계정 정책과 별개다.
 
-## 파견 계약
-
-승인된 단위를 파견할 때는 `chef worker run <단위> --role <역할> --runtime <런타임> --session <현재 세션 ID> --request-id <작업 ID>`를 쓴다. 구현 파일은 브리프 `files`의 기존 파일 하나 또는 정확한 프로젝트 상대 경로의 JSON 배열에서 읽는다. 배열은 승인된 새 파일도 담을 수 있다. `--file`로 그 범위 안의 파일만 선택할 수 있다. `--input-path`는 추가 읽기 경로, `--previous`는 같은 방식으로 실행한 역할의 후속 작업, `--prompt`는 해당 파견에 필요한 추가 지시를 전달한다. 검증 역할에는 등록된 계획 파일 경로와 해시를 연결한다. 독립 리뷰는 최신 통과 receipt에 묶인다. `--record-review`를 지정하면 응답의 `reviewRecord.status`로 기록 성공·대기·차단을 확인할 수 있다. 감독 프로세스가 결과 수집 뒤 중단됐으면 동일한 `worker run` 요청을 다시 보내 기록을 이어간다.
-
-추가 계약을 명시해야 할 때는 아래 JSON을 `--request`로 넘긴다. `inputPaths`는 실행 전후 동일성을 검사할 경로이고 `files`는 구현에 허용된 정확한 수정 범위다. 검증 실행 권한은 검증 계획에 묶인다. `requiredTools` 또는 `--required-tool`에는 실제로 필요한 도구만 넣는다. `hostTools`·`hostRoles` 또는 `--host-tool`·`--host-role`에는 현재 native 세션에서 확인한 도구와 등록 역할만 전달한다. 어댑터의 논리적 역할과 실제 등록 이름은 다를 수 있다. 호스트 전용 도구를 다른 런타임에서 요구하면 해당 후보는 제외된다.
-
-```json
-{
-  "project": "/absolute/project/path",
-  "ownerRuntime": "codex",
-  "ownerSession": "current-session-id",
-  "mission": "existing-mission-id",
-  "unit": "M2-U3",
-  "requestId": "M2-U3-review-1",
-  "hostRoles": ["chef:reviewer-small"],
-  "role": "reviewer-small",
-  "prompt": "The complete approved role brief",
-  "inputPaths": ["src/change.py", "tests/test_change.py"],
-  "files": [],
-  "requiredTools": ["Read", "Grep"],
-  "hostTools": [],
-  "condition": "small-review",
-  "previous": null,
-  "independent": true,
-  "timeout": 600
-}
-```
-
-`files`는 정확한 수정 파일 목록이며 아직 없는 새 파일도 지정할 수 있다. `inputPaths`는 파일과 디렉터리를 받으며 디렉터리는 최대 10,000개 파일의 내용을 고정한다. 프로젝트 내부를 가리키는 읽기 링크는 허용하고 외부로 나가는 링크는 거부한다. 쓰기 링크·정책 메타데이터·미션 제어 파일의 수정 권한은 부여하지 않는다.
-
-요청의 `actualRole`로 현재 단위에만 실제 역할을 선택할 수 있다. 어댑터의 해당 역할 또는 같은 역량의 기본 `chef:<role>`만 허용하고 `agents.allow`도 적용한다. 호스트의 실제 등록은 `hostRoles`로 별도 확인한다. 기본 어댑터나 다른 단위는 변경하지 않는다.
-
-검증 요청은 `role: verifier`, `files: []`, `verificationPlan: <owned mission plan>`으로 만들 수 있다. 계획 경로·해시·단위를 작업에 결부하며 외부 검증자는 이 계획의 정식 verify 호출만 예외적으로 실행할 수 있다. 질문·승인·완료 등 다른 미션 상태 변경 권한은 주지 않는다. 결과 파일은 검증 실행기가 관리하며 소스 수정 파일을 억지로 결과 범위 대신 넣지 않는다.
-
-`timeout`은 기본 600초이며 프로젝트 `workers.maxTimeoutSeconds`(기본 7200, 설정 범위 10~86400초) 안에서 정한다. 개별 검증 명령의 시간 제한과 전체 워커 예산은 별도다.
-
-요청은 표준 입력 JSON으로 전달할 수 있다. `--stored-brief`는 저장된 단위 브리프를 사용하고 `prompt`는 역할별 추가 지시로만 붙인다.
+## 파견·수집 계약
 
 ```text
-chef worker dispatch --request - --stored-brief
+chef dispatch U1 --role researcher
+chef dispatch U1 --role researcher --wait 30
+chef dispatch U1 --role researcher --status
+chef dispatch U1 --role researcher --cancel
+chef dispatch U1 --role researcher --retry
 ```
 
-요청은 등록된 프로젝트 루트와 `ownerRuntime`·`ownerSession`이 현재 ACTIVE 소유자와 일치하는 초기화된 미션에 결부된다. 미션을 열거나 이어받지 않으며 승인이나 완료 상태도 바꾸지 않는다. `requestId`는 논리적 역할 작업마다 필요한 안정된 고유 ID다. 같은 ID·요청을 재전송하면 기존 작업을 반환하고, 같은 ID로 내용이 달라지면 거부한다. 이전 결과를 확인하고 새 시도를 만들 때는 새 ID를 쓴다. 수정 후속 작업은 이전 job key를 `previous`에 넣는다. 관찰한 세션 ID와 역할 정책이 그대로인 경우에만 워커 세션을 재개한다. 독립 리뷰에는 `independent`를 지정해 새 맥락을 사용한다.
+`chef`는 현재 번들의 `python "<plugin-root>/chef_cli.py"`다. 프로젝트 루트에서 단독 명령으로 호출한다. 호출자 세션은 ACTIVE에서 복사하지 않고 native 훅에서 전달하며 실행 시 다시 대조한다. 훅의 내부 문맥은 2분·1회 실행에 결부된다. 후속 같은 호출은 저장된 실행을 재사용하므로 명령 실패·조회가 중복 실행을 만들지 않는다. `--retry`는 완료·실패·취소가 확인된 작업의 명시적 새 시도다.
 
-## 결과 수집
+`--prompt`는 추가 작업 지시, `--file`은 승인된 구현 파일의 선택, `--input-path`는 추가 읽기 입력이다. `--mode`·`--profile`·`--stage`는 필요한 실행 선택만 전달한다. 결과에는 단위·역할·실제 서비스·상태·요약·상세 기록 위치가 나온다. 내부 key·token을 복사하거나 결과 JSON을 작성하지 않는다. 검증·리뷰·미션 단위 완료는 기존 계약으로 판단하며 워커 성공만으로 완료하지 않는다.
 
-`dispatch`는 job `key`, 시도 `token`, 선택 경로, 상태와 `native` 여부를 반환한다. `native`가 true면 반환된 `actualRole` 이름으로 native 역할 도구를 실행한다. 끝난 뒤 `{"ok":true,"result":"summary","evidence":["reports/review.md"]}`처럼 결과를 표준 입력에 전달한다.
+읽기 역할은 Read·Grep·Glob 또는 허용된 literal 조회 명령을 사용한다. 임의 Python·셸 코드·리디렉션을 읽기 조회로 간주하지 않는다. 프로젝트의 추가 가드는 계속 적용된다. 정상 파견을 위해 문법·가드 소스를 조사하거나 파일을 손으로 조립해야 한다면 파견 오류다.
 
-```text
-chef worker native-result --key "<key>" --token "<token>" --result -
-```
-
-호스트가 표준 입력을 전달할 수 없으면 파일을 `--request` 또는 `--result`에 지정한다. 성공한 native 결과에는 실제 존재하는 프로젝트 상대 근거 파일이 있어야 한다. 코디네이터가 결과를 검토하고 단위 상태를 갱신한다.
-
-업데이트 전 요청도 저장된 key·token으로 수집한다. 저장소·요청 파일이나 기존 설치 경로를 고쳐 재접수하지 않는다. 접수 뒤 출력이나 입력 경로가 폴더·링크 등으로 바뀌거나 읽을 수 없으면, 결과의 `after`·`files`에 해당 경로의 오류를 남기고 `needs-inspection`으로 보존한다. 정상 파일의 SHA-256과 없는 파일의 `null` 형식은 유지한다. 오류가 있는 결과는 성공으로 수용하지 않으며 예약도 자동 해제하지 않는다. native 역할 도구가 끝난 것을 확인해 `native-result`로 수집한 뒤, 현재 변경과 오류를 확인하고 아래 `reconcile` 절차로 닫는다.
-
-`native`가 false면 별도 supervisor가 `dispatch` 종료 뒤에도 작업을 이어간다. 다음 명령은 로컬 상태만 확인하며 모델을 반복 호출하지 않는다. 작업 전 rate limit으로 native 세션에 handoff될 수 있으므로 반환된 레코드의 `native`를 매번 확인한다. true가 되면 `actualRole`·`brief`를 native 도구로 실행하고 결과를 기록한다. 완료된 결과와 근거를 확인한 뒤 작업에 반영한다.
-
-```text
-chef worker wait --key "<key>" --seconds 30
-```
-
-`status --key <key>`는 즉시 반환하는 로컬 조회다. 새 소유자 세션으로 미션을 재개했으면 ACTIVE 소유자를 먼저 확인한 뒤 `recover-owner`로 기존 작업 결과의 접근 소유권을 바꾼다. 이 명령은 작업을 다시 실행하지 않는다. 이전 소유자에 연결된 실행 중 워커는 소유권 검사에서 멈춘다.
-
-```text
-chef worker recover-owner --key "<key>" --token "<token>" --runtime "codex" --session "resumed-session-id"
-```
-
-취소가 필요할 때 반환된 시도 token으로 요청한다. 워커가 멈춘 뒤 부분 변경을 확인한다. native 작업은 역할 도구를 취소하고 결과를 수집한 뒤 취소 결과를 기록한다.
-
-```text
-chef worker cancel --key "<key>" --token "<token>"
-```
-
-중단된 워커가 프로세스나 부분 수정을 남길 수 있다. 추적 중인 프로세스가 모두 끝나고 출력 변경을 확인할 때까지 재시도하거나 파일 범위를 풀지 않는다. 이전 작업을 정리하려면 프로젝트 상대 근거 경로를 지정한다. `reconcile`은 관찰한 해시와 현재 출력 파일 상태를 기록하고 기존 시도를 실패로 닫지만 수정 내용을 되돌리지는 않는다. 후속 시도는 새 `requestId`를 쓴다.
-
-```text
-chef worker reconcile --key "<key>" --token "<token>" --evidence "reports/inspection.md"
-```
-
-상태 저장소 기본 경로는 `~/.chef/workers`다. `CHEF_WORKERS_HOME` 또는 명령 앞에 쓰는 전역 `--home` 옵션으로 바꿀 수 있다. 이 저장소는 같은 컴퓨터의 Chef 세션을 조정하는 로컬 기록소이며 원격 큐가 아니다. 자체 프로세스는 POSIX process group 또는 Windows Job Object로 관리한다. POSIX에서 해당 그룹을 벗어난 프로세스는 종료 보장에 포함되지 않는다. 도구·파일 범위 검사는 협력형 가드이며 일반 OS 파일시스템 sandbox가 아니다. 결과를 수용하기 전에 diff와 근거를 확인한다. `needs-inspection`은 부분 변경을 reconcile한 뒤에만 재시도한다. 라우터는 계정 할당량·잔여 크레딧·과금을 추산하지 않는다. 외부 워커는 각 런타임의 로그인이 필요하며 서비스 가용성이나 계정 정책에 따라 실패할 수 있다.
-
-## 가드 오류와 작업 수명
-
-필수 명령이 거부되면 다른 셸·래퍼로 반복하지 않고 명령·이유·변경 파일·미실행 검증을 반환한다. 외부 워커는 반복된 같은 거부를 `blocked.json`에 보존하고 실행을 중단한다. 이 결과는 성공이나 사용자 취소로 처리하지 않는다. 읽기 역할의 셸은 알려진 조회 명령에만 한정되며 임의 인터프리터·명령 실행 옵션·리디렉션·쓰기 파이프는 허용하지 않는다.
-
-입력 보호와 접수 잠금은 실제 워크스페이스 identity로 분리한다. 다른 프로젝트의 파일 스캔을 기다리지 않는다. 입력 링크 인덱스를 준비하는 동안 해당 워크스페이스의 쓰기만 잠시 보호한다. 같은 실제 파일의 충돌 검사와 실행 후 해시 검사는 유지한다. 업데이트할 때 이전 버전의 실행을 먼저 수집하고 설치본·훅을 함께 갱신한다. dashboard 표시 코드만 바뀐 경우에는 역할 워커 권한을 무효화하지 않는다.
-
+기존 `worker.py dispatch --request`·`native-result`와 key·token 기반 API는 이미 접수한 작업·기존 자동화를 수집하기 위한 호환 API로 유지한다. 새 코디네이터 절차에서 이 API를 구성하지 않는다. 저장소는 `CHEF_WORKERS_HOME` 또는 `~/.chef/workers`를 사용하며 기존 기록을 삭제·재접수하지 않는다. 중단된 작업의 부분 변경·프로세스를 확인한 뒤 `chef dispatch <단위> --role <역할> --reconcile`로 현재 상태의 검사 기록과 예약 해제를 요청한다. Chef가 근거 파일을 생성하며 살아 있는 실행이 있으면 거부한다. 새 시도는 그 뒤 `--retry`로 요청한다.
 
 ## 역할별 모델과 effort
 
@@ -256,7 +173,7 @@ Claude·Codex·Grok의 모델·effort 실행 기준은 **`~/.chef/config.json` �
 
 `"inherit"`는 native 역할 또는 외부 CLI의 상속 동작을 선택한다. 외부 CLI에서는 model·effort 옵션을 생략해 해당 CLI 설정을 사용하며 다른 서비스 코디네이터의 모델을 상속하지 않는다. 빈 문자열·null·잘못된 effort·손상된 JSON·지원하지 않는 configVersion은 오류다. 이를 설치본 기본값이나 다른 모델로 숨기지 않는다.
 
-`worker dispatch`·`worker run`은 `--stage initial|followup|escalated`, JSON 요청은 `stage`를 받는다. 생략하면 첫 실행은 initial, bound review에 이전 리뷰가 있으면 followup이다. 독립 리뷰는 stage와 무관하게 새 맥락을 사용한다.
+`chef dispatch`는 `--stage initial|followup|escalated`를 받는다. 생략하면 첫 실행은 initial, bound review에 이전 리뷰가 있으면 followup이다. 독립 리뷰는 stage와 무관하게 새 맥락을 사용한다.
 
 ```text
 python <plugin-root>/chef_cli.py config show
@@ -271,7 +188,7 @@ show는 전역 파일 경로·생성/보완 여부, model·effort·필드 출처
 
 doctor는 전역 파일의 생성·누락 항목 보완과 형식·모델·effort·native 등록 차이를 점검한다. 이미 선택한 값을 바꾸거나 손상된 파일을 초기값으로 덮어쓰지 않는다. 완성된 파일에서 필수 항목을 지웠으면 실제 파견은 중단하고 doctor로 복구한다. 전역 config 외의 ACTIVE·어댑터·다른 사용자 파일은 자동 수정하지 않는다.
 
-고정 native 역할이 전역 설정과 다르면 같은 서비스·같은 계정의 가드된 외부 CLI로 실행한다. 호스트 전용 도구가 필수여서 외부 실행이 불가능하면 후보를 사용할 수 없으며 다른 모델로 우회하지 않는다. 현재 도구에서 모델·effort를 관찰한 경우에만 JSON 요청의 `hostRoleSettings`로 실제 hostRoles의 설정을 전달할 수 있다. 디스크 파일을 고친 사실만으로 열린 세션에 반영됐다고 간주하지 않는다.
+native 역할은 현재 호스트에 실제 등록된 설정을 사용한다. 전역 설정과 다르면 짧은 dispatch로 전역 설정을 적용한 CLI를 실행한다. 디스크 파일을 고친 사실만으로 열린 세션의 등록이 바뀌었다고 간주하지 않는다. 호스트 전용 도구와 다른 모델 설정을 동시에 충족할 수 없으면 미확인 범위를 반환하며 다른 모델로 조용히 우회하지 않는다.
 
 Codex sync-native는 기존 기본 Chef 등록의 모델·effort만 전역 파일에 맞춘다. 사용자 지침이 다르면 거부하고 누락 역할·다른 파일·플러그인 캐시는 쓰지 않는다. 등록을 바꿨으면 세션을 다시 시작하고 실제 native 설정을 관찰해야 한다. `nativeObservationRequired`는 그 확인이 필요한 설정을 표시한다.
 
