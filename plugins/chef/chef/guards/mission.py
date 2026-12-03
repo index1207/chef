@@ -1097,8 +1097,6 @@ def main(runtime=""):
     except Exception as e:  # 가드 오류로 도구를 막지 않음
         outcome = Outcome(deny=f"Codex 워커 가드 확인 실패: {e}") if os.environ.get("CHEF_HERMES_WORKER") or os.environ.get("CHEF_WORKER_CONTEXT") else Outcome(messages=[f"미션 가드 꺼짐: 내부 오류 ({e})"])
     output = render_output(outcome)
-    if os.environ.get("CHEF_WORKER_CONTEXT") and outcome.deny:
-        output.update(decision="deny", reason=outcome.deny)
     if output:
         sys.stdout.write(json.dumps(output, ensure_ascii=True))
         sys.stdout.flush()

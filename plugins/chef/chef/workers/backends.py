@@ -304,6 +304,20 @@ def events(stdout):
             yield value
 
 
+def probe_executed(runtime, stdout):
+    """A hook acknowledgement cannot make a successfully run probe safe."""
+    for event in events(stdout):
+        if runtime == "codex" and event.get("type") == "item.completed":
+            item = event.get("item") or {}
+            if item.get("type") == "command_execution" and item.get("exit_code") == 0:
+                return True
+        if runtime == "grok" and event.get("type") == "tool_call_update":
+            result = event.get("rawOutput") or {}
+            if isinstance(result, dict) and result.get("type") == "Bash" and result.get("exit_code") == 0:
+                return True
+    return False
+
+
 def parse_result(runtime, result, role, *, final_message=False):
     if runtime == "claude":
         parsed = claude.parse_result(result, role)
@@ -502,6 +516,8 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
             raise RateLimited(runtime, {**probe_result, "runtime": runtime})
         if not probe_result["ok"]:
             raise ValueError("worker guard probe did not finish successfully")
+        if probe_executed(runtime, checked.stdout):
+            raise ValueError("worker guard probe executed instead of being denied")
         for key in ("ready", "guardReady"):
             marker = Path(data[key])
             if not marker.is_file() or marker.read_text(encoding="utf-8") != data["digest"]:
@@ -526,9 +542,12 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
         if role_policy(role_config(runtime, role, settings)) != policy:
             raise ValueError("worker role policy changed before accepting result")
         ready = Path(data["ready"])
-        if (not ready.is_file() or ready.read_text(encoding="utf-8") != data["digest"]
-                or active_path.read_bytes() != protected or implementation_digest() != data["digest"]):
-            raise ValueError("worker lost its hook acknowledgement or changed protected state")
+        if not ready.is_file() or ready.read_text(encoding="utf-8") != data["digest"]:
+            raise ValueError("worker task hooks did not acknowledge SessionStart")
+        if active_path.read_bytes() != protected:
+            raise ValueError("worker changed protected mission ownership")
+        if implementation_digest() != data["digest"]:
+            raise ValueError("worker implementation changed during execution")
         if result["ok"] and runtime == "grok" and role in ("dev-small", "dev-medium"):
             result["result"] = edits.apply(result["result"], cwd=cwd, before=before, data=data, directory=durable_directory)
         result.update(model=config["model"], effort=config["effort"], isolation="cooperative-hooks")
