@@ -6,6 +6,10 @@ import os
 
 import sys
 
+import subprocess
+
+import tomllib
+
 from pathlib import Path
 
 from types import SimpleNamespace
@@ -15,6 +19,71 @@ import pytest
 from chef.workers import backends, read_operations as queries
 
 from tests.integration.workers.read_setup import digest, worker, provider_settings
+
+
+def test_codex_core_environment_delivers_only_the_bound_context_to_query_children(worker, tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    owner = {"runtime": "claude", "session": "fictional-owner", "mission": "fictional-mission",
+             "state": str(state), "files": []}
+    (state / "ACTIVE").write_text(json.dumps({"id": owner["mission"], "session": owner["session"],
+                                             "runtime": owner["runtime"]}), encoding="utf-8")
+    outside = tmp_path / "unregistered.txt"
+    outside.write_text("unregistered", encoding="utf-8")
+    directory = tmp_path / "job space '한글' 🚀"
+    monkeypatch.setattr(backends, "auth", lambda *_: "/fictional/codex")
+    monkeypatch.setenv("FICTIONAL_PARENT_ONLY", "must-not-inherit")
+    settings = {"codexArguments": ["-c", 'shell_environment_policy.set.PRESERVED_VALUE="kept"',
+                                   "-c", 'shell_environment_policy.set.CHEF_WORKER_CONTEXT="stale"']}
+    phases = []
+
+    def fake_codex(argv, prompt, **kwargs):
+        # Emulate Codex's core inheritance and dotted CLI overrides, then run
+        # genuine query subprocesses with the resulting shell environment.
+        policy = {"inherit": "core", "set": {"EXISTING_VALUE": "unchanged"}}
+        for index, option in enumerate(argv[:-1]):
+            if option != "-c":
+                continue
+            overlay = tomllib.loads(argv[index + 1]).get("shell_environment_policy")
+            if overlay is not None:
+                assert set(overlay) == {"set"}
+                policy["set"].update(overlay["set"])
+        assert policy["inherit"] == "core"
+        assert policy["set"]["PRESERVED_VALUE"] == "kept"
+        assert policy["set"]["EXISTING_VALUE"] == "unchanged"
+        assert policy["set"][backends.context.ENV] == kwargs["env"][backends.context.ENV] == str(directory / "context.json")
+        data = json.loads(Path(policy["set"][backends.context.ENV]).read_text(encoding="utf-8"))
+        Path(data["ready"]).write_text(data["digest"], encoding="utf-8")
+        Path(data["guardReady"]).write_text(data["digest"], encoding="utf-8")
+        phases.append(data["phase"])
+        if data["phase"] == "work":
+            core_keys = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "LOCALAPPDATA"}
+            shell_env = {key: value for key, value in kwargs["env"].items() if key.upper() in core_keys}
+            assert backends.context.ENV not in shell_env and "FICTIONAL_PARENT_ONLY" not in shell_env
+            shell_env.update(policy["set"])
+            entry = data["readOperations"]["entrypoint"]
+
+            def query(*arguments):
+                child = subprocess.run([entry["python"], entry["path"], "query", *arguments],
+                    cwd=worker["cwd"], env=shell_env, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, encoding="utf-8", timeout=20)
+                return child.returncode, json.loads(child.stdout)
+
+            code, result = query("read", "--path", "chapter.txt")
+            assert code == 0 and result["ok"] and result["lines"] == ["첫째 줄", "둘째 줄", "마지막 줄"]
+            code, result = query("exists", "--path", "optional.txt")
+            assert code == 0 and result["ok"] and result["exists"] is False
+            code, result = query("read", "--path", str(outside))
+            assert code == 1 and not result["ok"] and "outside" in result["error"]
+        output = "\n".join(json.dumps(event) for event in (
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "READY"}},
+            {"type": "turn.completed"}))
+        return SimpleNamespace(returncode=0, stdout=output, stderr="")
+
+    monkeypatch.setattr(backends.process, "run", fake_codex)
+    result = backends.run("codex", "researcher", "Read the fictional chapter.", cwd=worker["cwd"],
+                          owner=owner, settings=settings, context_dir=directory, timeout=10)
+    assert result["ok"] and phases == ["probe", "work"]
 
 
 

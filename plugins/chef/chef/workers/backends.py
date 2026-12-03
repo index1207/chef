@@ -428,6 +428,8 @@ def command(runtime, executable, role, config, cwd, directory, settings, *, prob
         if config["effort"] not in ("", "inherit"):
             argv.extend(("-c", "model_reasoning_effort=" + json.dumps(config["effort"])))
         argv += extra_arguments({"workers": settings})
+        argv += ["-c", "shell_environment_policy.set." + context.ENV + "="
+                 + json.dumps(str(directory / "context.json"), ensure_ascii=False)]
         if probe:
             argv += ["-c", "project_doc_max_bytes=0"]
         if config.get("resume") and not probe:
