@@ -408,7 +408,7 @@ def rate_limit_evidence(stdout):
     return {}
 
 
-def command(runtime, executable, role, config, cwd, directory, settings, *, probe=False):
+def command(runtime, executable, role, config, cwd, directory, settings, *, probe=False, worker_data=None):
     if probe:
         config = {**config, "instructions": PROBE_INSTRUCTIONS}
     if runtime == "claude":
@@ -423,6 +423,11 @@ def command(runtime, executable, role, config, cwd, directory, settings, *, prob
                 "--disable", "multi_agent", "--sandbox", "read-only" if probe or role in context.READ_ONLY else "workspace-write",
                 "--skip-git-repo-check", "-C", cwd, "-c", 'model_provider="openai"',
                 "-c", 'forced_login_method="chatgpt"', "-c", "developer_instructions=" + json.dumps(config["instructions"])]
+        if not probe and role == "verifier" and worker_data and worker_data.get("owner", {}).get("verification"):
+            from chef.workers.verification import writable_directories
+
+            for path in writable_directories(worker_data, cwd):
+                argv.extend(("--add-dir", path))
         if config["model"] not in ("", "inherit"):
             argv.extend(("--model", config["model"]))
         if config["effort"] not in ("", "inherit"):
@@ -517,7 +522,8 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
             raise ValueError("worker role policy changed before execution")
         (directory / "prompt.txt").write_text(text, encoding="utf-8")
         execution_config = {**config, "session": str(uuid.uuid4()), "resume": False} if probe else config
-        argv = command(runtime, executable, role, execution_config, cwd, directory, settings, probe=probe)
+        argv = command(runtime, executable, role, execution_config, cwd, directory, settings,
+                       probe=probe, worker_data=data)
         def should_stop():
             blocker = directory / "blocked.json"
             repeated = blocker.exists() and json.loads(blocker.read_text(encoding="utf-8")).get("count", 0) >= 2

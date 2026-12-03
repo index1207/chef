@@ -229,6 +229,26 @@ def permitted(script, arguments, data):
     return not invocation_denial(script, arguments, data)
 
 
+def writable_directories(data, project):
+    """The registered verifier's one project-scoped execution lease directory."""
+    from contextvars import Context
+    from chef.verification import execution
+
+    invocation(data)
+    if not same_literal_path(project, data["cwd"]):
+        raise ValueError("verification sandbox project differs from the assigned workspace")
+
+    def locate():
+        # The child starts with fresh execution context, even if its parent is
+        # currently inspecting a different project's execution registry.
+        with execution.workspace_scope(project):
+            return execution.registry_directory()
+
+    directory = Context().run(locate)
+    directory.mkdir(parents=True, exist_ok=True)
+    return [str(directory)]
+
+
 def invocation(data, *, python=None):
     """Build the exact owner-bound argv; callers execute it with stdin=DEVNULL.
 

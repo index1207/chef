@@ -27,6 +27,55 @@ from chef.workers import context, read_operations, verification
 from tests.integration.workers.control_setup import WORKER_READ_COMMANDS, owner_arguments, wrong_selector, read_arguments, worker, command, payload
 
 
+def test_codex_verifier_sandbox_grants_only_its_validated_project_cache(worker, tmp_path, monkeypatch):
+    import copy
+    from pathlib import Path
+    from chef.verification import execution
+    from chef.workers import backends
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    with execution.workspace_scope(worker["cwd"]):
+        expected = execution.registry_directory()
+    other = tmp_path / "other-project"
+    other.mkdir()
+    with execution.workspace_scope(other):
+        other_cache = execution.registry_directory()
+        # A parent context must not silently choose another project's cache.
+        assert verification.writable_directories(worker, worker["cwd"]) == [str(expected)]
+    assert expected.is_dir() and not other_cache.exists()
+    config = {"model": "inherit", "effort": "inherit", "instructions": "fixture", "session": "fixture"}
+    args = ("codex", "fixture-cli", "verifier", config, worker["cwd"], tmp_path, {})
+    argv = backends.command(*args, worker_data=worker)
+    assert argv[argv.index("--sandbox") + 1] == "workspace-write"
+    assert [argv[index + 1] for index, value in enumerate(argv) if value == "--add-dir"] == [str(expected)]
+    for role in ("verifier", "researcher", "dev-medium"):
+        for probe in (False, True):
+            if role == "verifier" and not probe:
+                continue
+            argv = backends.command("codex", "fixture-cli", role, config, worker["cwd"], tmp_path, {},
+                                    probe=probe, worker_data=worker)
+            assert "--add-dir" not in argv
+    with pytest.raises(ValueError, match="sandbox project differs"):
+        verification.writable_directories(worker, str(other))
+    with pytest.raises(ValueError, match="sandbox project differs"):
+        backends.command("codex", "fixture-cli", "verifier", config, str(other), tmp_path, {}, worker_data=worker)
+    for field in ("verification", "readOperations"):
+        invalid = copy.deepcopy(worker)
+        if field == "verification":
+            invalid["owner"][field]["sha256"] = "0" * 64
+        else:
+            invalid[field]["entrypoint"]["sha256"] = "0" * 64
+        with pytest.raises(ValueError):
+            backends.command(*args, worker_data=invalid)
+    missing = copy.deepcopy(worker)
+    del missing["owner"]["verification"]
+    assert "--add-dir" not in backends.command(*args, worker_data=missing)
+    with pytest.raises(ValueError):
+        verification.writable_directories(missing, worker["cwd"])
+
+
 def test_cross_cache_verifier_uses_the_validated_issuer_authority(worker, tmp_path, monkeypatch):
     import copy
     import importlib.util
