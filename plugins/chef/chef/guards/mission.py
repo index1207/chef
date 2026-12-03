@@ -803,7 +803,9 @@ def execution_write_reason(payload):
                     name_literal = question_write_guard.absolute_path(new_name, fragment_cwd) in literal_paths or not any(char in new_name for char in "$`%~")
                     if source_literal and name_literal:
                         literal_paths.add(destination)
-        targets, subtrees = question_write_guard.shell_targets(command, tool_name, cwd, sys.modules[__name__])
+        from chef.guards.effects import mutation_paths
+
+        targets, subtrees = mutation_paths(command, tool_name, cwd)
         targets.extend(subtrees)
         resolved_targets = []
         for target in targets:

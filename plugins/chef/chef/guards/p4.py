@@ -68,6 +68,25 @@ def p4_deny_reason(adapter, fragments, problems):
     return ""
 
 
+def parse_resolve(arguments):
+    """Return (mode, change, files) when the command has one bounded mode."""
+    args = list(arguments)
+    mode, change = None, None
+    while args and args[0].startswith("-"):
+        flag = args.pop(0)
+        if flag in ("-n", "-N", "-am") and mode is None:
+            mode = flag
+        elif flag.startswith("-c") and change is None:
+            change = flag[2:] or (args.pop(0) if args else "")
+            if not re.fullmatch(r"[1-9][0-9]*", change):
+                return None
+        else:
+            return None
+    if mode is None or any(value.startswith("-") for value in args):
+        return None
+    return mode, change, args
+
+
 def expected_p4_client(project, adapter):
     # 이 폴더가 쓸 작업 공간: 슬롯 폴더면 slots.client 틀, 메인 폴더면 slots.mainClient, 아니면 .p4config 의 P4CLIENT
     if not project:

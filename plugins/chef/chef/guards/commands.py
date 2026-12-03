@@ -155,11 +155,31 @@ def p4_readonly(args):
         return False
     if not args:
         return False
-    command, rest = args[0], args[1:]
-    if command not in ("info", "where", "fstat", "opened", "diff", "diff2", "describe", "print",
-                       "changes", "files", "have", "ignores", "filelog", "annotate", "dirs"):
-        return False
-    return command != "print" or not any(value.startswith("-o") for value in rest)
+    return classify_p4(args[0], args[1:]) == "read"
+
+
+def classify_p4(command, args):
+    """Classify an already parsed Perforce operation, independent of authority."""
+    command, args = command.casefold(), list(args)
+    if command == "resolve":
+        from chef.guards.p4 import parse_resolve
+
+        parsed = parse_resolve(args)
+        return "preview" if parsed and parsed[0] in ("-n", "-N") else "write"
+    if command in ("change", "changelist", "client"):
+        spec = len(args) == 2 and (not args[1].startswith("-") if command == "client"
+                                    else bool(re.fullmatch(r"[1-9][0-9]*", args[1])))
+        return "read" if args[:1] == ["-o"] and (len(args) == 1 or spec) else "write"
+    if command in ("set", "login"):
+        return "read" if args == ([] if command == "set" else ["-s"]) else "write"
+    if command == "print":
+        return "write" if any(value.startswith("-o") for value in args) else "read"
+    if command in ("info", "where", "fstat", "opened", "diff", "diff2", "describe", "grep",
+                   "changes", "files", "have", "ignores", "filelog", "annotate", "dirs"):
+        return "read"
+    from chef.guards.contracts import P4_WRITE_COMMANDS
+
+    return "write" if command in P4_WRITE_COMMANDS else "unknown"
 
 
 def control_invocation(command, tool="Bash"):

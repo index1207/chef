@@ -524,7 +524,8 @@ def shell_targets(command, tool_name, cwd, guard):
     for start, end in sorted(embedded, reverse=True):
         command = command[:start] + re.sub(r"[^\r\n]", " ", command[start:end]) + command[end:]
     for fragment in ordered_fragments(command, tool_name, guard):
-        raw_tokens = SHELL_TOKEN.findall(fragment)
+        matches = list(SHELL_TOKEN.finditer(fragment))
+        raw_tokens = [match[0] for match in matches]
         tokens = [guard.unquote(token) for token in raw_tokens]
         if not tokens:
             continue
@@ -532,7 +533,9 @@ def shell_targets(command, tool_name, cwd, guard):
         target_start, subtree_start = len(targets), len(subtrees)
         for index, token in enumerate(raw_tokens[:-1]):
             if re.fullmatch(r"(?:\d|\*)?>>?", token):
-                targets.append(tokens[index + 1])
+                successor = matches[index + 1]
+                if matches[index].end() != successor.start() or not re.fullmatch(r"&[0-9]+", successor[0]):
+                    targets.append(tokens[index + 1])
         executable = re.split(r"[\\/]", tokens[0])[-1].casefold()
         if PYTHON_NAME.fullmatch(executable) and "-c" in tokens:
             index = tokens.index("-c") + 1
