@@ -185,7 +185,8 @@ def test_owner_control_2(tmp_path, capsys):
                         assert "cannot change mission" in context.denial(payload(worker, command(worker)))
                     if case_id == 'test_generated_invocation_is_exact_and_revoked_with_its_binding':
                         argv = verification.invocation(worker)
-                        assert argv[:2] == [sys.executable, str(verification.UNIFIED)]
+                        authority = read_operations.entrypoint(worker)
+                        assert argv[:2] == [authority["python"], authority["path"]]
                         assert verification.permitted(argv[1], argv[2:], worker)
                         assert not any(value in ("<", "/dev/null") for value in argv)
                         worker["owner"]["verification"]["sha256"] = "0" * 64

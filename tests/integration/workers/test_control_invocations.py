@@ -27,6 +27,59 @@ from chef.workers import context, read_operations, verification
 from tests.integration.workers.control_setup import WORKER_READ_COMMANDS, owner_arguments, wrong_selector, read_arguments, worker, command, payload
 
 
+def test_cross_cache_verifier_uses_the_validated_issuer_authority(worker, tmp_path, monkeypatch):
+    import copy
+    import importlib.util
+    import shutil
+
+    modules, scripts = [], []
+    for name in ("owner-cache", "guard-cache"):
+        cache = tmp_path / name
+        cache.mkdir()
+        script = cache / "chef_cli.py"
+        source = cache / "verification.py"
+        shutil.copyfile(verification.UNIFIED, script)
+        shutil.copyfile(verification.__file__, source)
+        spec = importlib.util.spec_from_file_location(name.replace("-", "_"), source)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.UNIFIED = script
+        modules.append(module)
+        scripts.append(script)
+    producer, consumer = modules
+    assert producer.UNIFIED != consumer.UNIFIED != verification.UNIFIED
+    monkeypatch.setattr(read_operations, "SCRIPT", scripts[0])
+    worker["readOperations"] = read_operations.bind({}, worker["cwd"])
+    authority = read_operations.entrypoint(worker)
+    argv = producer.invocation(worker)
+    assert argv[:2] == [authority["python"], str(scripts[0])]
+    assert consumer.invocation(worker) == argv
+    assert consumer.permitted(argv[1], argv[2:], worker)
+    monkeypatch.setattr(verification, "UNIFIED", scripts[1])
+    text = " ".join('"' + value + '"' for value in argv)
+    assert context.denial(payload(worker, text)) == ""
+    assert not consumer.permitted(str(scripts[1]), argv[2:], worker)
+    alias = tmp_path / "unregistered/chef_cli.py"
+    alias.parent.mkdir()
+    os.link(scripts[0], alias)
+    assert not consumer.permitted(str(alias), argv[2:], worker)
+    for field in ("sha256", "pythonSha256"):
+        changed = copy.deepcopy(worker)
+        changed["readOperations"]["entrypoint"][field] = "0" * 64
+        assert not consumer.permitted(argv[1], argv[2:], changed)
+        with pytest.raises(ValueError, match="identity changed"):
+            producer.invocation(changed)
+    missing = copy.deepcopy(worker)
+    del missing["readOperations"]["entrypoint"]
+    assert not consumer.permitted(argv[1], argv[2:], missing)
+    with pytest.raises(ValueError, match="registered Python image"):
+        producer.invocation(worker, python=str(tmp_path / "different-python"))
+    scripts[0].write_text("# changed issuer implementation", encoding="utf-8")
+    assert not consumer.permitted(argv[1], argv[2:], worker)
+    with pytest.raises(ValueError, match="identity changed"):
+        producer.invocation(worker)
+
+
 
 
 @pytest.mark.parametrize("unified", [False, True])

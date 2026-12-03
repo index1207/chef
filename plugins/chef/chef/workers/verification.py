@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import sys
 from pathlib import Path
 
 from chef.infrastructure.paths import inside_real_root, same_literal_path, same_path
@@ -178,7 +177,13 @@ def invocation_denial(script, arguments, data):
     binding = data.get("owner", {}).get("verification")
     if not binding or data.get("role") != "verifier":
         return "role workers cannot change mission or delegation state"
-    is_unified = same_literal_path(script, UNIFIED)
+    from chef.workers.read_operations import entrypoint
+
+    try:
+        authority = entrypoint(data)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return "verification entry point: " + str(error)
+    is_unified = same_literal_path(script, authority["path"])
     if not is_unified and not same_literal_path(script, LEGACY):
         return "verification command must use its registered Chef entry point"
     values = list(arguments)
@@ -232,10 +237,15 @@ def invocation(data, *, python=None):
     """
     binding = data.get("owner", {}).get("verification") or {}
     owner = data.get("owner", {})
+    from chef.workers.read_operations import entrypoint
+
+    authority = entrypoint(data)
+    if python is not None and not same_literal_path(python, authority["python"]):
+        raise ValueError("verification requires its registered Python image")
     arguments = ["verify", binding.get("unit", ""), "--plan", binding.get("path", ""),
                  "--runtime", owner.get("runtime", ""), "--project", data.get("cwd", ""),
                  "--mission", owner.get("mission", "")]
-    reason = invocation_denial(str(UNIFIED), arguments, data)
+    reason = invocation_denial(authority["path"], arguments, data)
     if reason:
         raise ValueError(reason)
-    return [python or sys.executable, str(UNIFIED), *arguments]
+    return [authority["python"], authority["path"], *arguments]

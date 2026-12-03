@@ -47,6 +47,8 @@ def test_worker_control_script_aliases_cannot_reuse_frozen_authority(worker, mon
     except OSError as error:
         pytest.skip("host cannot create this link: " + str(error))
     monkeypatch.setattr(verification, "UNIFIED", official)
+    monkeypatch.setattr(read_operations, "SCRIPT", official)
+    worker["readOperations"] = read_operations.bind({}, worker["cwd"])
     arguments = ["mission", "context", "--runtime", "codex", "--mission", "garden", "--project", worker["cwd"]]
     assert verification.control_read(str(official), arguments, worker)
     assert not verification.control_read(str(alias), arguments, worker)
