@@ -5,6 +5,17 @@ import pytest
 from chef.workers import policy
 
 
+def test_explicit_runtime_only_checks_the_selected_role():
+    settings = {"roleRouting": {"dev-small": {"runtime": "codex"},
+                                "dev-medium": {"runtime": "claude"}}}
+    actual = policy.resolve({"mode": "codex"}, settings, owner_runtime="claude", role="dev-small",
+                            global_workers={})
+    assert actual["allowedRuntimes"] == ["codex"]
+    with pytest.raises(ValueError, match="mode conflicts with workers.roleRouting"):
+        policy.resolve({"mode": "claude"}, settings, owner_runtime="claude", role="dev-small",
+                       global_workers={})
+
+
 @pytest.fixture
 def preferences(tmp_path, monkeypatch):
     path = tmp_path / "preferences.json"

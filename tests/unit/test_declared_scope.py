@@ -4,6 +4,22 @@ import pytest
 from chef.mission import unit_scope
 
 
+def test_existing_legacy_file_lists_are_exact_and_all_or_nothing(tmp_path):
+    (tmp_path / "src").mkdir()
+    for name in ("src/first.py", "second.py"):
+        (tmp_path / name).touch()
+    files = ["src/first.py", "second.py"]
+    for cell in ("src/first.py,second.py", "src/first.py, second.py"):
+        assert unit_scope.files(tmp_path, cell) == files
+        assert unit_scope.declared_scope(tmp_path, cell) == [{"path": path, "kind": "file"} for path in files]
+    for cell in ("src/first.py,missing.py", "src/first.py, src/", "src/first.py, ../escape.py",
+                 "src/first.py,,second.py", "src/first.py,", "src/first.py,\tsecond.py"):
+        assert unit_scope.files(tmp_path, cell) == []
+    (tmp_path / "src/first.py,second.py").touch()
+    assert unit_scope.files(tmp_path, "src/first.py,second.py") == ["src/first.py,second.py"]
+    assert unit_scope.files(tmp_path, json.dumps(files)) == files
+
+
 
 
 

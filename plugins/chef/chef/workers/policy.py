@@ -55,13 +55,13 @@ def resolve(request, settings, *, owner_runtime, role, global_workers=None):
             raise ValueError("profile routing requires registered workers.profiles")
     fixed = owner_runtime if mode == "native" else mode
     allowed = list(runtimes)
+    pinned = rules.get(role, {}).get("runtime", "auto")
     if mode != "auto":
         if fixed not in runtimes:
             raise ValueError("worker mode conflicts with workers.runtimes")
-        if any(rule["runtime"] not in ("auto", fixed) for rule in rules.values()):
+        if pinned not in ("auto", fixed):
             raise ValueError("worker mode conflicts with workers.roleRouting")
         allowed = [fixed]
-    pinned = rules.get(role, {}).get("runtime", "auto")
     if pinned != "auto":
         allowed = [pinned]
     result = {"mode": mode, "runtimes": list(runtimes),

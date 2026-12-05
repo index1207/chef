@@ -32,7 +32,7 @@ def build(args):
     stored_files = unit_scope.files(located.project, owner["brief"]["files"])
     if role not in controller.READ_ONLY and role != "verifier":
         if not stored_files:
-            raise ValueError("unit files must be an existing file or a JSON array of exact relative file paths; "
+            raise ValueError("unit files must be existing exact relative files or a JSON array of exact relative paths; "
                              "update the approved brief or use a request with explicit files")
         requested = controller.project_paths(located.project, args.file or stored_files, "files")
         if any(value not in stored_files for value in requested):

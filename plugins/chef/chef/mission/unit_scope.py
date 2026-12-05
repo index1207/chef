@@ -21,14 +21,16 @@ def _entry(root, entry):
 
 
 def files(project, cell):
+    if not isinstance(cell, str):
+        return []
+    root = Path(project).resolve()
     structured = cell.startswith("[")
     try:
-        entries = json.loads(cell) if structured else [cell]
+        entries = json.loads(cell) if structured else _legacy_files(root, cell)
     except ValueError:
         return []
     if not isinstance(entries, list):
         return []
-    root = Path(project).resolve()
     result = []
     for entry in entries:
         checked = _entry(root, entry)
@@ -39,6 +41,25 @@ def files(project, cell):
             return []
         result.append(value)
     return list(dict.fromkeys(result))
+
+
+def _legacy_entries(cell):
+    if cell != cell.strip() or any(ord(char) < 32 for char in cell):
+        return []
+    entries = [entry.strip(" ") for entry in cell.split(",")]
+    return entries if all(entries) else []
+
+
+def _legacy_files(root, cell):
+    parts = _legacy_entries(cell)
+    if len(parts) < 2:
+        return [cell]
+    whole = _entry(root, cell)
+    if whole is not None and whole[1].is_file():
+        # Preserve the previously valid single-file spelling. The writer can
+        # select both interpretations explicitly via a JSON array.
+        return [cell]
+    return parts
 
 
 def declared_scope(project, cell):
@@ -54,7 +75,9 @@ def declared_scope(project, cell):
         return [{"path": value, "kind": "file"} for value in files(project, cell)]
     root = Path(project).resolve()
     result = []
-    for entry in (value for value in cell.split(",") if value):
+    exact = _entry(root, cell)
+    entries = [cell] if exact is not None and exact[1].is_file() else _legacy_entries(cell)
+    for entry in entries:
         explicit = entry.endswith(("/", "\\"))
         checked = _entry(root, entry[:-1] if explicit else entry)
         if checked is None:
