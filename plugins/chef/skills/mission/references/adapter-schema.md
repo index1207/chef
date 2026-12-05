@@ -233,13 +233,13 @@ PC마다 다른 값은 같은 폴더의 `local.json`에 둔다. 깊은 병합으
 | `paths.vcsRoot` | 프로젝트 폴더 기준 VCS 루트 상대 경로. 프로젝트 폴더 = VCS 루트라고 가정하지 않는다 |
 | `paths.stateDir` | 프로젝트 폴더 기준 미션 상태 폴더. VCS에 올리지 않는 곳이어야 한다 |
 | `stages[]` | 미션 단계 순서. `kind`는 `research` / `design` / `implement` / `review`. `design`은 `skill`과 `optional`을 가진다. 없으면 `research → implement → review` |
-| `guard.deny[]` | 미션 진행 중 막을 명령의 정규식(대소문자 무시)과 이유. 명령 조각마다 검사한다(아래 "가드") |
+| `guard.deny[]` | 명시적으로 등록한 검증 명령과 가드 진단에서 검사할 정규식 및 이유. Hermes의 기존 셸 가드에도 적용한다. Claude·Codex·Grok의 일반 셸 호출에는 적용하지 않는다 |
 | `guard.deny[].except` | 선택 문자열 배열. 각 정규식이 같은 조각 전체에 맞을 때 그 deny 규칙만 면제한다. 다른 조각·규칙은 계속 검사한다 |
 | `guard.deny[].exceptCommand` | 선택 정규식 배열. 원문 전체가 맞고 가드가 단일 리터럴 조회·출력 명령으로 인정할 때 그 deny 규칙만 면제한다. 연쇄·파이프·치환·동적 실행·제어 문자·리다이렉션은 예외 불가. 기존 `except`의 조각 fullmatch 동작은 유지 |
-| `guard.allow[]` | 선택 문자열 정규식 배열. 명령 조각 **전체**가 맞으면(`fullmatch`, 대소문자 무시) 그 조각은 `deny`·`p4Deny`를 보지 않는다. 여러 규칙이 같이 쓰는 검증된 예외(예: `--check-only`)를 한 곳에 둔다. `p4Client` 검사는 그대로 받는다 |
-| `guard.p4Deny[]` | 선택. p4 하위 명령 이름으로 막는 규칙 `{"commands": [...], "when": "<정규식>", "unless": "<정규식>", "reason"}`. 실행 파일 경로·따옴표·`&`·전역 옵션(`-c`·`-u`·`-p` 등)은 훅이 해석하므로 정규식에 다시 쓰지 않는다. `when`·`unless`는 하위 명령 뒤 인자(따옴표 벗겨 공백으로 이음)에 `search` |
+| `guard.allow[]` | 명령 검사 API의 선택적 예외. 명령 조각 **전체**가 맞으면(`fullmatch`, 대소문자 무시) 그 조각은 `deny`·`p4Deny`를 보지 않으며, `p4Client` 검사는 그대로 받는다 |
+| `guard.p4Deny[]` | 등록 검증·진단과 Hermes의 기존 셸 가드에 적용하는 선택적 P4 규칙 `{"commands": [...], "when": "<정규식>", "unless": "<정규식>", "reason"}`. `when`·`unless`는 하위 명령 뒤 인자에 적용한다. Claude·Codex·Grok의 일반 셸에는 적용하지 않는다 |
 | `guard.coordinatorWrite` | 선택 glob 배열(프로젝트 폴더 기준, `**` 여러 단계·`*` 한 단계, 대소문자 무시). 있으면 미션 진행 중 ACTIVE 세션의 메인 코디네이터(`agent_id` 없음)가 Write·Edit·MultiEdit·NotebookEdit로 프로젝트 안 이 목록 밖 파일을 쓰면 막는다. 서브에이전트·다른 세션·프로젝트 밖 경로(메모리 등)는 보지 않는다. 예: `["_My/missions/**"]`. Claude 훅만 적용(Codex 훅은 셸 명령만 받음) |
-| `guard.p4Client` | 선택. `{"require": true}`면 미션 중 p4 쓰기 명령에 전역 `-c <작업 공간>` 필수, 이 폴더 작업 공간(슬롯 `slots.client` 틀·메인 `slots.mainClient`·`.p4config`)과 달라도 막음. `commands`로 대상 하위 명령 목록을 바꿀 수 있다. 래퍼 `p4c.py`가 자동으로 붙인다 |
+| `guard.p4Client` | 선택. 명령 검사 API와 Hermes의 기존 가드에서 `{"require": true}`면 P4 쓰기 명령에 현재 작업 공간의 전역 `-c <작업 공간>`을 요구한다. `commands`로 대상 하위 명령 목록을 바꿀 수 있다. 래퍼 `p4c.py`의 자체 작업 공간 검사는 그대로 적용한다 |
 | `mission.staleHours` | 선택. ACTIVE 끊김 의심 기준 시간(기본 24, 0이면 끔). 환경변수 `HAN_STALE_HOURS`가 우선. 표시만 하고 자동으로 닫지 않는다(`close-stale --force-close-stale`) |
 | `roles.*` | 역할별 실제 에이전트·스킬 이름. 없는 역할의 기본값은 chef 역할이다(research `chef:researcher`, implement `chef:dev-medium`, verify `chef:verifier`, review·audit `chef:code-reviewer`, reviewSmall `chef:reviewer-small`). 일반 에이전트로 대신하지 않고, 역할 에이전트가 없으면 사용자에게 알린다 |
 | `roles.implementSmall` | 승인된 문서·정해진 소규모 수정 담당. 없으면 implement. 구현과 독립 리뷰 분리는 유지 |
@@ -283,9 +283,9 @@ PC마다 다른 값은 같은 폴더의 `local.json`에 둔다. 깊은 병합으
 
 ## 가드
 
-가드 훅은 Bash·PowerShell 명령마다 돈다(`guard.coordinatorWrite`가 있으면 Claude의 파일 쓰기 도구에도). 어댑터를 못 찾으면 미션 마커 명령에만 `가드 꺼짐` 알림을 주고
-(위 "어댑터 찾기"), 다른 명령에는 아무것도 하지 않는다.
+Claude·Codex·Grok의 일반 Bash·PowerShell 호출에는 Chef가 허용·거부 결정을 내리지 않는다. 호스트와 실제 도구의 권한이 적용된다. Chef 자체 제어 명령은 실제 호출 세션과 작업공간에서 확인하며, 구조화된 파일 쓰기 도구의 질문 정본·검증 입력 보호는 일반 셸과 별개다.
 
+아래 명령 검사 규칙은 명시적으로 등록한 검증, 가드 진단 API와 Hermes의 기존 가드 범위를 설명한다. Claude·Codex·Grok의 일반 셸 실행에 등록이나 1회 승인을 요구하지 않는다.
 - **조각 검사**: 줄 이음(Bash `\`, PowerShell `` ` `` + 줄바꿈)을 합치고 줄바꿈·`;`·`&&`·`||`·`|`·`&`·`{`·`}`로
   나눈다. `cmd /c`·`xargs`·`env` 같은 래퍼를 벗기고, `$(...)`·백틱 안쪽도 조각으로 본다. 같은 명령 안의
   단순 변수 대입(`NAME=값`, `$NAME = 값`)은 뒤 조각에서 치환한다. 규칙은 `^`로 조각 첫머리에 고정해
@@ -310,13 +310,12 @@ PC마다 다른 값은 같은 폴더의 `local.json`에 둔다. 깊은 병합으
   - `mission_control.py open <id> ...` — 없으면 만들고 이 세션에 건다. 다른 미션이 있으면 거부
   - `mission_control.py resume <id> ...` — 같은 미션을 이 세션에 다시 건다(압축·재시작 뒤)
   - `mission_control.py close <id> ...` — 지우고 `allow-once`도 지운다. 연 세션에서만(손상된 ACTIVE는 예외)
-- **세션 범위**: ACTIVE의 `session`과 같은 세션만 막는다. 서브에이전트는 부모 세션의 `session_id`로 훅에 들어오므로 같이 막힌다(2026-10-15 실측). 다른 세션은 경고만 받는다.
-- **1회 허용**: `<stateDir>/<id>/allow-once`에 명령 문자열이 한 줄로 있으면 그 명령은 한 번 통과하고 줄이 지워진다.
-  사용자가 그 명령을 그 자리에서 승인했을 때만 쓴다. 읽다가 오류가 나면 막는다.
+- **Hermes의 기존 세션 범위**: ACTIVE의 `session`에 해당하는 셸에 기존 가드와 `allow-once`를 적용한다.
+  Claude·Codex·Grok의 일반 셸 훅은 이전 `allow-once` 파일에 남은 명령을 검사하거나 소비하지 않는다.
 - **세션 기록**: open·resume 마커 때 `<stateDir>/<id>/sessions.tsv`에 `at action session transcript` 한 줄을 덧붙인다.
   transcript 는 훅 payload 의 `transcript_path`(없으면 빈 값). 미션 끝 기록 감사가 상태 CLI `transcripts`로 읽는다.
 - **알림**: 가드가 꺼졌거나 경고가 있으면 사용자(`systemMessage`)와 모델(`additionalContext`) 모두에게 알린다.
-- 가드는 걸림줄이다. 문자열을 조립하는 식의 의도적 회피까지 막지는 못한다. 실제 통제는 스킬의 멈춤 규칙이다.
+- 가드는 OS나 VCS의 권한을 대신 집행하지 않는다. 명령을 실행할 때 호스트가 부여한 권한과 실제 도구의 작업공간·계정 정책을 따른다.
 - 훅은 PATH의 `python`으로 돈다. `check_guard.py --doctor`로 이 PC의 python이 진짜 실행되는지 확인한다.
 
 ## 서브에이전트 허용 목록

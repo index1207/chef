@@ -138,6 +138,11 @@ def control_read_denial(script, arguments, data, *, cwd=None):
         if (same_literal_path(script, UNIFIED) or same_literal_path(script, LEGACY)) and values[:1] == ["preflight"]:
             return "worker preflight is not a bounded read; the parent must preflight the registered verifier plan"
         return None
+    return scoped_read_denial(data, args, arguments, cwd=cwd)
+
+
+def scoped_read_denial(data, args, arguments, *, cwd=None):
+    """Check the actual parsed query without reinterpreting an outer CLI group."""
     try:
         _read_scope(data, args, arguments, cwd=cwd or data["cwd"])
         return ""

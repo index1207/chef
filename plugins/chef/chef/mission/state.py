@@ -1105,7 +1105,32 @@ def readonly_arguments(arguments, *, unified=False):
     return readonly_request(arguments, unified=unified) is not None
 
 
+def validate_worker_operation(args, argv):
+    """Keep existing managed scope at the receiver, even through an ordinary shell."""
+    from chef.workers import context, verification as worker_verification
+
+    if not os.environ.get(context.ENV):
+        return
+    try:
+        data = context.read()
+        script = worker_verification.UNIFIED if args.unified else worker_verification.LEGACY
+        if args.handler == cmd_verify:
+            if data["owner"].get("supervisedVerification"):
+                # cmd_verify validates this supervisor's argv, live reservation and frozen plan.
+                return
+            denied = worker_verification.invocation_denial(script, argv, data)
+        elif worker_read_handler(args):
+            denied = worker_verification.scoped_read_denial(data, args, argv, cwd=os.getcwd())
+        else:
+            denied = "role workers cannot change mission or delegation state"
+        if denied:
+            raise StateError(denied)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise StateError(str(error)) from error
+
+
 def main(argv=None, runtime="claude", *, unified=False):
+    argv = list(sys.argv[1:] if argv is None else argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
@@ -1115,12 +1140,13 @@ def main(argv=None, runtime="claude", *, unified=False):
         except SystemExit:
             return OK
         args.unified = unified
+        runtime = getattr(args, "runtime", None) or runtime
+        validate_worker_operation(args, argv)
         if args.handler in (cmd_inspect, cmd_document_compare, cmd_question_patch, cmd_question_template,
                             cmd_review_worker, cmd_unit_template):
             for line in args.handler({}, args):
                 print(line)
             return getattr(args, "exit_code", OK)
-        runtime = getattr(args, "runtime", None) or runtime
         try:
             located = infrastructure_configuration.locate(args.project, runtime)
             adapter = infrastructure_configuration.read_adapter(located.adapter_path, runtime)
@@ -1151,6 +1177,14 @@ def main(argv=None, runtime="claude", *, unified=False):
             mission_id = active.id
         if not standalone and not mission_guard.valid_mission_id(mission_id):
             raise StateError(f"미션 id 형식 오류: {mission_id}")
+        if args.handler == cmd_review and args.job is not None:
+            from chef.mission import owner_commands
+
+            try:
+                owner_commands.consume("review", argv, project=located.project, mission=mission_id,
+                                       runtime=runtime, session=args.session)
+            except ValueError as error:
+                raise StateError(str(error)) from error
         readonly = readonly_handler(args)
         lock_name = mission_id
         if args.handler == cmd_verify:

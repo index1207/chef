@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sys
 
 from chef.cli.input_json import stdin_object
 from chef.guards.adapters import GuardOff
@@ -12,15 +13,34 @@ from chef.verification.contracts import VerificationError
 from chef.workers import controller
 from chef.workers.store import Store
 from chef.infrastructure.storage import atomic_write_json
+from chef.mission import owner_commands
 
 REQUEST_PREFLIGHT_API_VERSION = 1
 
 
-def summary(value, store):
+def _public_status(value):
+    """Return observational data without a credential or token-bearing path."""
+    token = value.get("token")
+
+    def clean(item):
+        if isinstance(item, str) and isinstance(token, str) and token:
+            return item.replace(token, "[redacted]")
+        if isinstance(item, dict):
+            return {clean(key): clean(detail) for key, detail in item.items()}
+        if isinstance(item, list):
+            return [clean(detail) for detail in item]
+        return item
+
+    return clean({key: item for key, item in value.items() if key != "token"})
+
+
+def summary(value, store, *, expose_token=False, public_read=False):
     """Keep polling output small while preserving complete local evidence."""
-    fields = ("key", "token", "status", "native", "actualRole", "route", "created", "cancellationRequested",
+    fields = ("key", "status", "native", "actualRole", "route", "created", "cancellationRequested",
               "cancelNative", "instruction", "reviewRecord")
     output = {name: value[name] for name in fields if name in value}
+    if expose_token and "token" in value:
+        output["token"] = value["token"]
     output["mode"] = value["request"].get("mode", "auto")
     output["explicitRolePreferences"] = value["request"].get("explicitRolePreferences", {})
     if value["request"].get("managedExecution"):
@@ -28,8 +48,8 @@ def summary(value, store):
     output["allowedRuntimes"] = value["request"].get("allowedRuntimes", list(controller.RUNTIMES))
     if "allowedProfiles" in value["request"]:
         output["allowedProfiles"] = value["request"]["allowedProfiles"]
-    directory = controller.attempt_directory(store, value)
-    output["details"] = str(directory)
+    if not public_read:
+        output["details"] = str(controller.attempt_directory(store, value))
     if value.get("native") and value.get("status") in ("reserved", "running"):
         output["brief"] = value.get("brief", value["request"]["prompt"])
     result = value.get("result")
@@ -181,12 +201,14 @@ def request_for_dispatch(argv):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = argument_parser().parse_args(argv)
     try:
-        store = Store(args.home)
         exit_code = 0
         if args.command == "run":
             request = run_request(args)
+            _owner_operation(argv, request)
+            store = Store(args.home)
             value = controller.dispatch(request, store=store)
             value = (controller.wait(value["key"], seconds=args.wait_seconds, store=store)
                      if args.wait_seconds else controller.status(value["key"], store=store))
@@ -211,24 +233,43 @@ def main(argv=None):
                 if args.stored_brief:
                     request["useStoredBrief"] = True
                 request = _dispatch_options(args, request)
+            _owner_operation(argv, request)
+            store = Store(args.home)
             value = controller.dispatch(request, store=store)
-        elif args.command == "status":
-            value = controller.status(args.key, store=store)
-        elif args.command == "cancel":
-            value = controller.cancel(args.key, args.token, store=store)
-        elif args.command == "wait":
-            value = controller.wait(args.key, seconds=args.seconds, store=store)
-        elif args.command == "recover-owner":
-            value = controller.recover_owner(args.key, args.token, args.runtime, args.session, store=store)
-        elif args.command == "reconcile":
-            value = controller.reconcile(args.key, args.token, args.evidence, store=store)
-        elif args.command == "native-result":
-            result = stdin_object() if args.result == "-" else controller.read_json(args.result)
-            value = controller.native_result(args.key, args.token, result, store=store)
         else:
-            value = controller.supervise(args.key, args.token, store=store)
-        print(json.dumps(value if getattr(args, "details", False) else summary(value, store), ensure_ascii=False))
+            store = Store(args.home)
+            value = _existing_operation(args, store)
+        read_only = args.command in ("status", "wait")
+        if read_only:
+            value = _public_status(value)
+        if getattr(args, "details", False):
+            report = value
+        else:
+            report = summary(value, store, expose_token=not read_only, public_read=read_only)
+        print(json.dumps(report, ensure_ascii=False))
         return exit_code
     except (OSError, ValueError, RuntimeError, GuardOff, UsageError, StateError, VerificationError) as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=False))
         return 1
+
+
+def _owner_operation(argv, request):
+    owner_commands.consume("worker", argv, project=request.get("project"), mission=request.get("mission"),
+                           runtime=request.get("ownerRuntime"), session=request.get("ownerSession"))
+
+
+def _existing_operation(args, store):
+    if args.command == "status":
+        return controller.status(args.key, store=store)
+    if args.command == "cancel":
+        return controller.cancel(args.key, args.token, store=store)
+    if args.command == "wait":
+        return controller.wait(args.key, seconds=args.seconds, store=store)
+    if args.command == "recover-owner":
+        return controller.recover_owner(args.key, args.token, args.runtime, args.session, store=store)
+    if args.command == "reconcile":
+        return controller.reconcile(args.key, args.token, args.evidence, store=store)
+    if args.command == "native-result":
+        result = stdin_object() if args.result == "-" else controller.read_json(args.result)
+        return controller.native_result(args.key, args.token, result, store=store)
+    return controller.supervise(args.key, args.token, store=store)

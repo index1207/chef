@@ -831,11 +831,75 @@ def execution_write_reason(payload):
     return ""
 
 
+def _ambient_shell(payload):
+    """Ordinary shell permission stays with the host on these runtimes."""
+    return (
+        payload.get("han_runtime") != "hermes"
+        and not payload.get("han_hermes_worker")
+        and payload.get("tool_name") in (
+            *GUARDED_TOOLS, "exec_command", "functions.exec_command", "functions.exec", "exec",
+        )
+    )
+
+
+def _chef_shell_controls(command, tool_name, cwd):
+    """Recognize only explicit Chef control invocations, not shell effects."""
+    if not isinstance(command, str):
+        return ()
+    lower = command.casefold()
+    if not any(name in lower for name in (
+        "chef_cli.py", "mission_control.py", "mission_state.py", "worker.py",
+    )):
+        return ()
+    from chef.guards.commands import control_invocation
+    from chef.infrastructure.paths import same_literal_path
+    from chef.locations import PLUGIN_ROOT
+
+    cwd = cwd if isinstance(cwd, str) and os.path.isabs(cwd) else os.getcwd()
+    owned = (
+        "chef_cli.py", "mission_control.py", "worker.py",
+        "skills/mission/scripts/mission_state.py",
+        "codex/skills/chef-mission/scripts/mission_state.py",
+    )
+    return tuple(
+        (path, arguments)
+        for script, arguments in control_invocation(command, tool_name)
+        if not any(arg in ("--help", "-h") for arg in arguments)
+        for path in owned
+        if same_literal_path(os.path.join(cwd, script), PLUGIN_ROOT / path)
+    )
+
+
+def _chef_shell_marker(command, tool_name):
+    return (
+        ("han-mission" in command.casefold() or "chef-mission" in command.casefold())
+        and contains_marker(command, tool_name)
+    )
+
+
+def _ambient_heartbeat(payload):
+    try:
+        if payload.get("han_origin_cwd"):
+            contexts = question_write_guard.mission_contexts(payload, [], sys.modules[__name__])
+            if not contexts:
+                return
+            located, adapter = contexts[0]
+        else:
+            located = find_adapter(payload)
+            adapter = load_adapter(located.adapter_path, runtime=payload.get("han_runtime", "claude"))
+        heartbeat(state_dir_of(located.project, adapter), payload)
+    except Exception:  # Activity reporting must never decide an ordinary shell call.
+        pass
+
+
 def _decide(payload, *, marker_mode="", marker_locked=False, marker_snapshot=None):
+    ambient = _ambient_shell(payload)
     try:
         payload = normalize_shared_payload(payload)
     except SharedAllowOnceError as error:
-        return Outcome(deny=f"명령 입력 확인 실패: {error}")
+        # An unrecognizable shell payload cannot prepare a trusted Chef call.
+        # It does not give Chef authority to deny the shell invocation itself.
+        return Outcome() if ambient else Outcome(deny=f"명령 입력 확인 실패: {error}")
     if payload.get("han_worker"):
         from chef.workers.context import denial
 
@@ -849,15 +913,16 @@ def _decide(payload, *, marker_mode="", marker_locked=False, marker_snapshot=Non
             return Outcome(deny=denied)
     payload = question_write_guard.resolved_payload(payload)
     outcome = Outcome()
-    outcome.deny = execution_write_reason(payload)
-    if outcome.deny:
-        return outcome
-    try:
-        outcome.deny = question_write_guard.question_write_reason(payload, sys.modules[__name__])
-    except GuardOff as e:
-        outcome.messages.append(f"질문 쓰기 가드 확인 실패: {e}")
-    if outcome.deny:
-        return outcome
+    if not ambient:
+        outcome.deny = execution_write_reason(payload)
+        if outcome.deny:
+            return outcome
+        try:
+            outcome.deny = question_write_guard.question_write_reason(payload, sys.modules[__name__])
+        except GuardOff as e:
+            outcome.messages.append(f"질문 쓰기 가드 확인 실패: {e}")
+        if outcome.deny:
+            return outcome
     tool_name = payload.get("tool_name")
     if tool_name in (*WRITE_TOOLS, *question_write_guard.PATCH_TOOLS):
         try:
@@ -866,23 +931,56 @@ def _decide(payload, *, marker_mode="", marker_locked=False, marker_snapshot=Non
             return outcome
     if tool_name not in GUARDED_TOOLS:
         return outcome
-    command = (payload.get("tool_input") or {}).get("command")
+    command = (question_write_guard.input_mapping(payload) if ambient else payload.get("tool_input") or {}).get("command")
     if not isinstance(command, str):
         return outcome
-    from chef.guards.commands import owned_worker_command_denial
-
-    if denial := owned_worker_command_denial(payload, command, tool_name):
-        return Outcome(deny=denial)
+    marker_command = ambient and _chef_shell_marker(command, tool_name)
+    controls = _chef_shell_controls(command, tool_name, payload.get("cwd")) if ambient else ()
     from chef.mission import transitions
 
-    try:
-        transition = transitions.invocation(command, tool_name)
-        if transition is not None:
-            return transitions.prepare(payload, transition)
-    except (ValueError, OSError, GuardOff, AdapterNotFound, RuntimeError) as error:
-        return Outcome(deny=f"Mission transition rejected: {error}")
+    transition_call = not ambient
+    if ambient:
+        if controls:
+            from chef.cli.unified import transition_args
 
-    marker_command = contains_marker(command, tool_name)
+            unified = [args for name, args in controls if name == "chef_cli.py"]
+            transition_call = any(name == "mission_control.py" for name, _ in controls) or any(
+                transition_args(args) is not None for args in unified
+            )
+            dispatch_call = any(args[:1] == ["dispatch"] for args in unified)
+            truncated = payload.get("toolInputTruncated") or payload.get("tool_input_truncated")
+            if (transition_call or dispatch_call or marker_command) and truncated:
+                return Outcome(deny="Chef 제어 입력이 잘림. 전용 명령을 단독 호출할 것")
+            if dispatch_call:
+                outcome = _prepare_dispatch(payload, command, tool_name, outcome)
+                return outcome
+            if not transition_call:
+                from chef.mission import owner_commands
+
+                try:
+                    if owner_commands.prepare(payload, command, tool_name):
+                        return outcome
+                except (ValueError, OSError, GuardOff, AdapterNotFound, RuntimeError) as error:
+                    return Outcome(deny=f"Chef control rejected: {error}")
+    else:
+        from chef.guards.commands import owned_worker_command_denial
+
+        if denial := owned_worker_command_denial(payload, command, tool_name):
+            return Outcome(deny=denial)
+
+    if transition_call:
+        try:
+            transition = transitions.invocation(command, tool_name)
+            if transition is not None:
+                return transitions.prepare(payload, transition)
+        except (ValueError, OSError, GuardOff, AdapterNotFound, RuntimeError) as error:
+            return Outcome(deny=f"Mission transition rejected: {error}")
+
+    if ambient and not marker_command:
+        _ambient_heartbeat(payload)
+        return outcome
+    if not ambient:
+        marker_command = contains_marker(command, tool_name)
     entry_context = {}
     entry_marker = MARKER.fullmatch(command.strip())
     if marker_command and not entry_marker:
@@ -1044,24 +1142,29 @@ def _decide(payload, *, marker_mode="", marker_locked=False, marker_snapshot=Non
     return outcome
 
 
+def _prepare_dispatch(payload, command, tool, outcome):
+    from chef.workers import dispatch
+    from chef.infrastructure.errors import UsageError
+    from chef.mission.contracts import StateError
+    from chef.verification.contracts import VerificationError
+
+    try:
+        argv = dispatch.invocation(command, tool)
+        if argv is not None:
+            dispatch.prepare(payload, argv)
+    except (ValueError, OSError, GuardOff, AdapterNotFound, RuntimeError, UsageError, StateError, VerificationError) as error:
+        outcome.deny = f"Chef dispatch rejected: {error}"
+    return outcome
+
+
 def decide(payload, **options):
     outcome = _decide(payload, **options)
-    if not outcome.deny:
-        from chef.workers import dispatch
-        from chef.infrastructure.errors import UsageError
-        from chef.mission.contracts import StateError
-        from chef.verification.contracts import VerificationError
-
+    if not outcome.deny and not _ambient_shell(payload):
+        # Preserve the legacy Hermes hook's dispatch behavior.
         tool = payload.get("tool_name")
-        inputs = payload.get("tool_input")
-        command = inputs.get("command") if isinstance(inputs, dict) else None
+        command = question_write_guard.input_mapping(payload).get("command")
         if tool in GUARDED_TOOLS and isinstance(command, str):
-            try:
-                argv = dispatch.invocation(command, tool)
-                if argv is not None:
-                    dispatch.prepare(payload, argv)
-            except (ValueError, OSError, GuardOff, AdapterNotFound, RuntimeError, UsageError, StateError, VerificationError) as error:
-                outcome.deny = f"Chef dispatch rejected: {error}"
+            _prepare_dispatch(payload, command, tool, outcome)
     return outcome
 
 

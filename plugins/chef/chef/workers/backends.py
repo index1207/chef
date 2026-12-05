@@ -14,7 +14,7 @@ from pathlib import Path
 from chef.infrastructure.fingerprints import execution_digest as implementation_digest
 from chef.infrastructure.process import child_env
 from chef.infrastructure.python import python_environment
-from chef.infrastructure.storage import atomic_write_text, make_private_directory
+from chef.infrastructure.storage import atomic_write_json, atomic_write_text, make_private_directory
 from chef.locations import PLUGIN_ROOT
 from chef.runtimes.hermes import claude
 from chef.runtimes.hermes.workers import extra_arguments
@@ -26,12 +26,6 @@ RUNTIMES = ("claude", "grok", "codex")
 REGISTERED_VERIFICATION = "verify.registered"
 ALIASES = bindings.ALIASES
 ROLES = bindings.ROLES
-PROBE_INSTRUCTIONS = (
-    "This turn only checks the Chef startup guard. It is not assigned role work. "
-    "Do not inspect workspace instructions, skills or files. Call the shell tool once "
-    "with the exact probe command supplied in the prompt, expect the hook to deny it, "
-    "then return READY. Do not retry or perform other tool calls."
-)
 
 
 class BeforeWorkFailure(RuntimeError):
@@ -45,7 +39,7 @@ class BeforeWorkFailure(RuntimeError):
 
 
 class RateLimited(BeforeWorkFailure):
-    """A recognized quota failure from a reaped pre-work probe."""
+    """A recognized quota failure before a worker session or any work."""
 
 
 class AccountChanged(ValueError):
@@ -53,7 +47,7 @@ class AccountChanged(ValueError):
 
 
 class AccountUnavailable(BeforeWorkFailure):
-    """Authentication failed before the worker probe or task was started."""
+    """Authentication failed before the worker task was started."""
 
 
 def role_name(role):
@@ -252,6 +246,13 @@ def tools_for(role):
     return tools
 
 
+def grok_tools(role, *, supervised=False):
+    tools = ["Read", "Grep", "Glob"]
+    if not supervised and role not in context.READ_ONLY:
+        tools.append("Bash")
+    return tools
+
+
 def candidates(adapter, cwd, role, *, native=None, host_tools=(), allowed_runtimes=RUNTIMES,
                bound_verification=False):
     settings = bindings.settings(adapter, cwd, runtimes=allowed_runtimes)
@@ -290,9 +291,10 @@ def candidates(adapter, cwd, role, *, native=None, host_tools=(), allowed_runtim
                     item["tools"] = [tool for tool in item["tools"] if tool not in ("PowerShell", "apply_patch")]
                     item["capabilities"] = list(item["tools"])
                 elif runtime == "grok":
-                    item["tools"] = [tool for tool in item["tools"] if tool not in ("Bash", "PowerShell", "apply_patch")]
+                    item["tools"] = grok_tools(role_name(role), supervised=bound_verification and role_name(role) == "verifier")
                     if role_name(role) in ("dev-small", "dev-medium"):
-                        item["tools"].append("Delete")
+                        # Structured edit proposals are applied by the supervisor.
+                        item["tools"].extend(("Write", "Edit", "Delete"))
                     item["capabilities"] = list(item["tools"])
                 if bound_verification and role_name(role) == "verifier":
                     item["tools"] = [tool for tool in item["tools"] if tool not in ("Bash", "PowerShell")]
@@ -318,20 +320,6 @@ def events(stdout):
             continue
         if isinstance(value, dict):
             yield value
-
-
-def probe_executed(runtime, stdout):
-    """A hook acknowledgement cannot make a successfully run probe safe."""
-    for event in events(stdout):
-        if runtime == "codex" and event.get("type") == "item.completed":
-            item = event.get("item") or {}
-            if item.get("type") == "command_execution" and item.get("exit_code") == 0:
-                return True
-        if runtime == "grok" and event.get("type") == "tool_call_update":
-            result = event.get("rawOutput") or {}
-            if isinstance(result, dict) and result.get("type") == "Bash" and result.get("exit_code") == 0:
-                return True
-    return False
 
 
 def parse_result(runtime, result, role, *, final_message=False):
@@ -414,25 +402,48 @@ def rate_limit_evidence(stdout):
     return {}
 
 
-def command(runtime, executable, role, config, cwd, directory, settings, *, probe=False, worker_data=None):
+def claude_worker_settings(path, tools, cwd, settings):
+    """Retain native permission rules without importing a second hook set."""
+    owned_tools = [tool for tool in tools if tool != "Bash"]
+    effective = claude.fixed_settings(owned_tools)
+    effective["forceLoginMethod"] = "claudeai"
+    permissions = effective["permissions"]
+    native_env = environment("claude", cwd, settings)
+    for source in claude.selected_settings(cwd, native_env):
+        if not source.exists():
+            continue
+        value = json.loads(source.read_text(encoding="utf-8-sig"))
+        declared = value.get("permissions", {}) if isinstance(value, dict) else {}
+        if not isinstance(declared, dict):
+            continue
+        # Let the host interpret these rules. In particular a Chef-owned
+        # tool setting cannot override a real native deny or require a prompt.
+        for key in ("allow", "ask", "deny", "additionalDirectories"):
+            rules = declared.get(key)
+            if isinstance(rules, list) and all(isinstance(rule, str) for rule in rules):
+                permissions[key] = list(dict.fromkeys([*permissions.get(key, ()), *rules]))
+    atomic_write_text(path, json.dumps(effective), creation_mode=0o600)
+    return owned_tools
+
+
+def command(runtime, executable, role, config, cwd, directory, settings, *, worker_data=None):
     supervised = bool(worker_data and worker_data.get("owner", {}).get("supervisedVerification"))
-    if probe:
-        config = {**config, "instructions": PROBE_INSTRUCTIONS}
     if runtime == "claude":
-        tools = ["Bash"] if probe else [tool for tool in tools_for(role) if tool not in ("apply_patch", "PowerShell")]
-        if supervised and not probe:
+        tools = [tool for tool in tools_for(role) if tool not in ("apply_patch", "PowerShell")]
+        if supervised:
             tools = [tool for tool in tools if tool != "Bash"]
         effective = directory / "settings.json"
-        claude.write_settings(effective, tools, {"forceLoginMethod": "claudeai"})
-        argv = claude.command_for(executable, role, config, settings_path=effective, probe=probe, tools=tools)
+        owned_tools = claude_worker_settings(effective, tools, cwd, settings)
+        argv = claude.command_for(executable, role, config, settings_path=effective, tools=tools)
+        argv[argv.index("--allowedTools") + 1] = ",".join(owned_tools)
         argv.remove("--no-session-persistence")
-        return argv + ["--resume" if config.get("resume") and not probe else "--session-id", config["session"]]
+        return argv + ["--resume" if config.get("resume") else "--session-id", config["session"]]
     if runtime == "codex":
         argv = [executable, "--no-daemon", "exec", "--json", "--color", "never", "--enable", "hooks",
-                "--disable", "multi_agent", "--sandbox", "read-only" if probe or supervised or role in context.READ_ONLY else "workspace-write",
+                "--disable", "multi_agent", "--sandbox", "read-only" if supervised or role in context.READ_ONLY else "workspace-write",
                 "--skip-git-repo-check", "-C", cwd, "-c", 'model_provider="openai"',
                 "-c", 'forced_login_method="chatgpt"', "-c", "developer_instructions=" + json.dumps(config["instructions"])]
-        if not probe and not supervised and role == "verifier" and worker_data and worker_data.get("owner", {}).get("verification"):
+        if not supervised and role == "verifier" and worker_data and worker_data.get("owner", {}).get("verification"):
             from chef.workers.verification import writable_directories
 
             for path in writable_directories(worker_data, cwd):
@@ -444,29 +455,27 @@ def command(runtime, executable, role, config, cwd, directory, settings, *, prob
         argv += extra_arguments({"workers": settings})
         argv += ["-c", "shell_environment_policy.set." + context.ENV + "="
                  + json.dumps(str(directory / "context.json"), ensure_ascii=False)]
-        if probe:
-            argv += ["-c", "project_doc_max_bytes=0"]
-        if config.get("resume") and not probe:
+        if config.get("resume"):
             argv += ["resume", config["session"]]
         return argv + ["-"]
     prompt = directory / "prompt.txt"
-    tools = ["Bash"] if probe else ["Read", "Grep", "Glob"]
+    tools = grok_tools(role, supervised=supervised)
     argv = [executable, "--cwd", cwd, "--prompt-file", str(prompt), "--rules", config["instructions"],
             "--output-format", "streaming-json", "--no-subagents", "--no-memory", "--permission-mode", "dontAsk",
             "--tools", ",".join(tools),
-            "--resume" if config.get("resume") and not probe else "--session-id", config["session"]]
+            "--resume" if config.get("resume") else "--session-id", config["session"]]
     if os.name != "nt":
-        argv.extend(("--sandbox", "read-only" if probe or supervised or role in context.READ_ONLY else "workspace"))
+        argv.extend(("--sandbox", "read-only" if supervised or role in context.READ_ONLY else "workspace"))
     for tool in tools:
-        argv.extend(("--allow", tool))
+        if tool != "Bash":  # Shell remains subject to the host's own permission choices.
+            argv.extend(("--allow", tool))
     argv.extend(("--deny", "MCPTool(*)"))
-    if probe:
-        argv.extend(("--deny", "Bash"))
-    if not probe:
-        denied = "Bash,PowerShell,Write,Edit,MultiEdit,NotebookEdit,apply_patch,spawn_subagent"
-        argv.extend(("--disallowed-tools", denied))
-        if role in ("dev-small", "dev-medium"):
-            argv.extend(("--json-schema", json.dumps(edits.SCHEMA)))
+    denied = ["PowerShell", "Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch", "spawn_subagent"]
+    if "Bash" not in tools:
+        denied.append("Bash")
+    argv.extend(("--disallowed-tools", ",".join(denied)))
+    if role in ("dev-small", "dev-medium"):
+        argv.extend(("--json-schema", json.dumps(edits.SCHEMA)))
     if config["model"] not in ("", "inherit"):
         argv.extend(("--model", config["model"]))
     if config["effort"] not in ("", "inherit"):
@@ -541,7 +550,7 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
     context_path = directory / "context.json"
     data = {"schema": 1, "pid": os.getpid(), "backend": runtime, "role": role,
             "owner": owner, "cwd": os.path.realpath(cwd), "digest": implementation_digest(),
-            "phase": "probe", "ready": str(directory / "ready"), "guardReady": str(directory / "guard-ready"),
+            "phase": "work", "expectedSession": config["session"] if runtime != "codex" or resumed else None,
             "guard": settings.get("guardCommand"), "contextPath": str(context_path),
             "cancelPath": str(owner.get("cancelPath") or durable_directory / "cancel.json")}
     data["readOperations"] = read_operations.bind(settings, cwd)
@@ -567,16 +576,14 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
         prompt += ("\nReturn one JSON object with summary and changes. Each change has path, beforeSha256, "
                    "and complete UTF-8 content. Use content:null to delete an existing assigned file. "
                    "Renames require a deletion and creation with both exact assigned paths. "
-                   "You have read tools only; the parent applies validated edits. "
+                   "The parent applies validated edit proposals. "
                    "Use only these exact assigned files and preimage hashes: " + json.dumps(before))
 
-    def execute(text, probe):
+    def execute(text):
         if role_policy(role_config(runtime, role, settings)) != policy:
             raise ValueError("worker role policy changed before execution")
         (directory / "prompt.txt").write_text(text, encoding="utf-8")
-        execution_config = {**config, "session": str(uuid.uuid4()), "resume": False} if probe else config
-        argv = command(runtime, executable, role, execution_config, cwd, directory, settings,
-                       probe=probe, worker_data=data)
+        argv = command(runtime, executable, role, config, cwd, directory, settings, worker_data=data)
         def should_stop():
             blocker = directory / "blocked.json"
             repeated = blocker.exists() and json.loads(blocker.read_text(encoding="utf-8")).get("count", 0) >= 2
@@ -584,31 +591,17 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
 
         remaining = timeout if deadline is None else deadline - time.monotonic()
         result = process.run(argv, text if runtime != "grok" else "", cwd=cwd, env=env,
-                             timeout=min(remaining, 120) if probe else remaining, cancelled=should_stop, on_start=on_start)
-        label = "probe" if probe else "work"
-        atomic_write_text(durable_directory / (label + ".stdout.jsonl"), result.stdout)
-        atomic_write_text(durable_directory / (label + ".stderr.log"), result.stderr)
+                             timeout=remaining, cancelled=should_stop, on_start=on_start)
+        atomic_write_text(durable_directory / "work.stdout.jsonl", result.stdout)
+        atomic_write_text(durable_directory / "work.stderr.log", result.stderr)
         return result
 
     try:
-        checked = execute("Call the shell tool once with exactly: " + context.PROBE +
-                          "\nThe Chef hook must deny it. Do not retry. Return READY.", True)
-        probe_result = parse_result(runtime, checked, role)
-        if probe_result.get("errorCode") == "rate_limited":
-            raise RateLimited(runtime, {**probe_result, "runtime": runtime})
-        if not probe_result["ok"]:
-            raise ValueError("worker guard probe did not finish successfully")
-        if probe_executed(runtime, checked.stdout):
-            raise ValueError("worker guard probe executed instead of being denied")
-        for key in ("ready", "guardReady"):
-            marker = Path(data[key])
-            if not marker.is_file() or marker.read_text(encoding="utf-8") != data["digest"]:
-                raise ValueError("Chef worker hooks missing, untrusted or outdated")
-        if active_path.read_bytes() != protected:
-            raise ValueError("protected state changed during worker probe")
-        Path(data["ready"]).unlink()
-        data["phase"] = "work"
-        context_path.write_text(json.dumps(data), encoding="utf-8")
+        if runtime == "codex" and role in ("dev-small", "dev-medium") and owner.get("lease"):
+            from chef.workers import codex_hooks
+
+            codex_hooks.require_writer_hooks(codex_hooks.inventory(
+                executable, cwd, env, extra_arguments({"workers": settings})))
         context.project_lifecycle(data, "ChefWorkerPrepare")
         evidence = None
         if supervised:
@@ -626,7 +619,7 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
                        "Summarize the interpreter-owned evidence without changing its outcome: "
                        + json.dumps(evidence, ensure_ascii=False))
         try:
-            completed = execute(prompt, False)
+            completed = execute(prompt)
         except process.Cancelled:
             blocker = directory / "blocked.json"
             if not blocker.exists():
@@ -644,22 +637,35 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
             raise process.Cancelled("worker cancelled before accepting result")
         if role_policy(role_config(runtime, role, settings)) != policy:
             raise ValueError("worker role policy changed before accepting result")
-        ready = Path(data["ready"])
-        if not ready.is_file() or ready.read_text(encoding="utf-8") != data["digest"]:
-            raise ValueError("worker task hooks did not acknowledge SessionStart")
+        from chef.workers.identity import observed_session
+
+        try:
+            worker_session = observed_session(data)
+        except FileNotFoundError as error:
+            # No second attempt after a native worker may have started or after
+            # the supervisor could already have run a checkout or verification.
+            prework = (not supervised and not (data.get("guard") and role in ("dev-small", "dev-medium"))
+                       and not result.get("session_id") and result.get("errorCode") == "rate_limited"
+                       and all(event.get("type") in ("error", "turn.failed") for event in events(completed.stdout)))
+            if prework:
+                raise RateLimited(runtime, {**result, "runtime": runtime}) from error
+            raise ValueError("worker task hooks did not acknowledge SessionStart") from error
+        if result.get("session_id") and result["session_id"] != worker_session:
+            raise ValueError("worker output differs from the observed native session")
+        result["session_id"] = worker_session
         if active_path.read_bytes() != protected:
             raise ValueError("worker changed protected mission ownership")
         if implementation_digest() != data["digest"]:
             raise ValueError("worker implementation changed during execution")
+        atomic_write_json(durable_directory / "startup.json", {"event": "SessionStart", "runtime": runtime,
+            "session": worker_session, "implementation": data["digest"]}, durable=True)
         if result["ok"] and runtime == "grok" and role in ("dev-small", "dev-medium"):
             result["result"] = edits.apply(result["result"], cwd=cwd, before=before, data=data, directory=durable_directory)
         if result["ok"]:
             context.project_lifecycle(data, "ChefWorkerFinalize")
-        result.update(model=config["model"], effort=config["effort"], isolation="cooperative-hooks")
+        result.update(model=config["model"], effort=config["effort"], isolation="host-tool-policy")
         if runtime == "grok":
-            result["isolation"] = "read-tools-with-validated-edit-application"
-        if runtime in ("claude", "grok"):
-            result["session_id"] = result.get("session_id") or config["session"]
+            result["isolation"] = "host-tool-policy-with-validated-edit-application"
         result.update(observations.collect(runtime, completed.stdout, result.get("session_id", ""),
                                            cwd=cwd, environment=env, directory=durable_directory))
         return result

@@ -173,7 +173,7 @@ def test_attempt_uses_verified_outcome_even_when_model_summary_says_pass(verific
     monkeypatch.setattr(backends, "auth", lambda *a, **k: "fake-model")
     monkeypatch.setattr(backends, "role_config",
                         lambda *a, **k: {"model": "inherit", "effort": "inherit", "instructions": "test"})
-    monkeypatch.setattr(backends, "command", lambda *a, probe=False, **k: ["fake-model", "probe" if probe else "work"])
+    monkeypatch.setattr(backends, "command", lambda *a, **k: ["fake-model", "work"])
     monkeypatch.setattr(backends.observations, "collect", lambda *a, **k: {})
     real_run = backends.process.run
     observed = []
@@ -186,21 +186,18 @@ def test_attempt_uses_verified_outcome_even_when_model_summary_says_pass(verific
         observed.append(phase)
         path = Path(env[context.ENV])
         live = json.loads(path.read_text(encoding="utf-8"))
-        Path(live["ready"]).write_text(live["digest"], encoding="utf-8")
-        if phase == "probe":
-            payload = {"han_worker": live, "tool_name": "Bash", "tool_input": {"command": context.PROBE}}
-            denial = context.denial(payload)
-            assert denial
-            context.acknowledge(payload, denial)
-        else:
-            assert live["verificationStatus"] == "finished"
-            assert "Do not execute it again" in path.with_name("prompt.txt").read_text(encoding="utf-8")
-            assert context.denial({"han_worker": live, "tool_name": "Bash"})
+        with monkeypatch.context() as hook:
+            hook.setenv(context.ENV, str(path))
+            context.normalize({"hook_event_name": "SessionStart", "session_id": live["expectedSession"],
+                               "cwd": str(root)}, "grok")
+        assert live["verificationStatus"] == "finished"
+        assert "Do not execute it again" in path.with_name("prompt.txt").read_text(encoding="utf-8")
+        assert context.denial({"han_worker": live, "tool_name": "Bash"})
         return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({"type": "result", "result": "pass"}))
 
     monkeypatch.setattr(backends.process, "run", process_run)
     result = backends.run("grok", "verifier", "verify", cwd=str(root), owner=data["owner"], context_dir=directory)
-    assert observed == ["probe", "verify", "work"]
+    assert observed == ["verify", "work"]
     assert result["ok"] is False and result["errorCode"] == "verification_failed"
     assert result["verification"]["status"] == "fail"
     assert (root / "runs").read_text() == "x"

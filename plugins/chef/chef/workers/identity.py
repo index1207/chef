@@ -114,6 +114,11 @@ def _reservation(data):
     return request, lease["key"]
 
 
+def verify_reservation(data):
+    """Require the live supervisor and frozen job without exporting lease data."""
+    _reservation(data)
+
+
 def verify_supervisor_argv(data, payload):
     from chef.workers import verification
 

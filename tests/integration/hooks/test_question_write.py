@@ -23,9 +23,9 @@ def project(tmp_path, monkeypatch):
     return root
 
 
-def decide(project, tool, key, target, session="owner"):
+def decide(project, tool, key, target, session="owner", runtime="claude"):
     return mission_guard.decide({
-        "cwd": str(project), "session_id": session, "han_runtime": "claude",
+        "cwd": str(project), "session_id": session, "han_runtime": runtime,
         "tool_name": tool, "tool_input": {key: target},
     })
 
@@ -47,7 +47,7 @@ def test_question_paths_are_denied_for_each_write_tool(project):
             assert decide(project, tool, key, target).deny, (tool, target)
 
 
-def test_patch_aliases_and_history_parents_stay_protected(project):
+def test_structured_patch_aliases_keep_question_paths_protected(project):
     headers = ["Add File", "Update File", "Delete File", "Move to"]
     keys = ["command", "patch", "input", "patch_text"]
     for header in headers:
@@ -59,16 +59,22 @@ def test_patch_aliases_and_history_parents_stay_protected(project):
             assert decide(project, "apply_patch", key, patch).deny, (header, key)
     draft = "*** Begin Patch\n*** Add File: state/mission/details/ask-1.md\n+text\n*** End Patch"
     assert not decide(project, "apply_patch", "command", draft).deny
+
+
+def test_only_legacy_hermes_shell_hook_enforces_question_paths(project):
     mission = project / "state/mission"
     history = mission / "details/history/confirm-A2.md"
     history.parent.mkdir(parents=True)
     history.write_text("# generated", encoding="utf-8")
     (mission / "confirm-A2.md").write_text("current", encoding="utf-8")
-    assert decide(project, "Bash", "command", 'rm -rf "state/mission/details"').deny
+    command = 'rm -rf "state/mission/details"'
+    for runtime in ("claude", "codex", "grok"):
+        assert mission_guard.render_output(decide(project, "Bash", "command", command, runtime=runtime)) == {}
+    assert decide(project, "Bash", "command", command, runtime="hermes").deny
     notes = mission / "details/history/notes.md"
     notes.write_text("# notes", encoding="utf-8")
     (mission / "confirm-A2.md").unlink()
-    assert not decide(project, "Bash", "command", 'rm -rf "state/mission/details/history/notes.md"').deny
+    assert not decide(project, "Bash", "command", 'rm -rf "state/mission/details/history/notes.md"', runtime="hermes").deny
 
 
 def test_ordinary_source_read_is_allowed(project):

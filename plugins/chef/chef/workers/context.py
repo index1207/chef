@@ -9,12 +9,19 @@ from pathlib import Path
 
 from chef.infrastructure.fingerprints import execution_digest as implementation_digest
 from chef.infrastructure.locking import process_alive
-from chef.infrastructure.paths import inside_real_root, is_link, same_path
+from chef.infrastructure.paths import inside_real_root, is_link, same_literal_path, same_path
+from chef.locations import PLUGIN_ROOT
 
 ENV = "CHEF_WORKER_CONTEXT"
-PROBE = "echo han-mission open chef-worker-probe"
 READ_ONLY = ("researcher", "code-reviewer", "reviewer-small")
+SHELL_TOOLS = ("Bash", "PowerShell")
 PROJECT_LIFECYCLE_TIMEOUT = 330
+CONTROL_ENTRYPOINTS = tuple(PLUGIN_ROOT / name for name in (
+    "chef_cli.py", "mission_control.py", "worker.py", "hooks/mission_entry.py",
+    "skills/mission/scripts/mission_entry.py", "skills/mission/scripts/mission_state.py",
+    "codex/skills/chef-mission/scripts/mission_entry.py", "codex/skills/chef-mission/scripts/mission_state.py",
+    "grok/scripts/mission_entry.py",
+))
 
 
 def read():
@@ -54,29 +61,35 @@ def normalize(payload, runtime):
         return payload
     if data["backend"] != runtime:
         raise ValueError("worker hook runtime differs from assigned backend")
+    input_control = not ambient_shell(payload, data)
     cwd = os.path.realpath(payload.get("cwd") or data["cwd"])
-    if not same_path(cwd, data["cwd"]) and not inside_real_root(data["cwd"], cwd):
+    if input_control and not same_path(cwd, data["cwd"]) and not inside_real_root(data["cwd"], cwd):
         raise ValueError("worker tool cwd escaped its workspace")
     inputs = payload.get("tool_input")
-    if isinstance(inputs, dict):
+    if input_control and isinstance(inputs, dict):
         for key in ("cwd", "workdir"):
             if inputs.get(key):
                 target = os.path.realpath(os.path.join(cwd, inputs[key]))
                 if not same_path(target, data["cwd"]) and not inside_real_root(data["cwd"], target):
                     raise ValueError("worker tool working directory escaped its workspace")
-    if payload.get("hook_event_name") == "SessionStart":
-        if data["phase"] == "work" and data["owner"].get("lease"):
-            from chef.workers.identity import remember_session
+    if payload.get("hook_event_name") == "SessionStart" and data["phase"] == "work":
+        from chef.workers.identity import remember_session, verify_reservation
 
-            remember_session(data, payload.get("session_id"))
-        Path(data["ready"]).write_text(data["digest"], encoding="utf-8")
+        # The native listener reports its actual session inside the already
+        # bound job. An expected ID is available for Claude/Grok and resumed Codex.
+        session = payload.get("session_id")
+        if data.get("expectedSession") and session != data["expectedSession"]:
+            raise ValueError("native SessionStart differs from the launched worker session")
+        if data["owner"].get("lease"):
+            verify_reservation(data)
+        remember_session(data, session)
     owner = data["owner"]
     actor, session = "chef-" + data["backend"] + "-worker", None
     if owner.get("lease"):
         from chef.workers.identity import attempt_actor, observed_session
 
         actor = attempt_actor(data)
-        if data["phase"] == "work":
+        if data["phase"] == "work" and input_control:
             session = observed_session(data)
             if payload.get("session_id") != session:
                 raise ValueError("native hook session differs from the observed worker")
@@ -126,39 +139,64 @@ def project_lifecycle(data, operation):
 def acknowledge(payload, denied):
     data = payload.get("han_worker")
     inputs = payload.get("tool_input") or {}
-    if data and denied and isinstance(inputs, dict) and inputs.get("command") == PROBE:
-        Path(data["guardReady"]).write_text(data["digest"], encoding="utf-8")
     if data and denied and data.get("phase") == "work" and data.get("contextPath"):
         from chef.infrastructure.storage import atomic_write_json
 
         target = Path(data["contextPath"]).parent / "blocked.json"
         previous = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
         count = previous.get("count", 0) + 1 if previous.get("reason") == denied else 1
-        atomic_write_json(target, {"reason": denied, "command": inputs.get("command", ""), "count": count})
+        command = inputs.get("command", "") if isinstance(inputs, dict) else ""
+        atomic_write_json(target, {"reason": denied, "command": command, "count": count})
+
+
+def chef_controls(payload, data):
+    """Recognize only actual Chef entrypoints, never unrelated script names."""
+    from chef.guards.commands import control_invocation
+
+    tool = payload.get("tool_name")
+    inputs = payload.get("tool_input")
+    command = inputs.get("command") if isinstance(inputs, dict) else None
+    if tool not in SHELL_TOOLS or not isinstance(command, str):
+        return []
+    cwd = payload.get("cwd") or data["cwd"]
+    effective = os.path.join(cwd, inputs.get("workdir") or inputs.get("cwd") or "")
+    issuer = data.get("readOperations", {}).get("entrypoint", {}).get("path")
+    trusted = (*CONTROL_ENTRYPOINTS, issuer) if isinstance(issuer, str) else CONTROL_ENTRYPOINTS
+    return [(script, arguments) for script, arguments in control_invocation(command, tool)
+            if (script in ("han-mission", "chef-mission") and arguments[:1] in (["open"], ["resume"], ["close"]))
+            or any(same_literal_path(os.path.join(effective, script), entry) for entry in trusted)]
+
+
+def ambient_shell(payload, data):
+    """An ordinary role's shell is authorized by its host, not the project callback."""
+    return (payload.get("tool_name") in SHELL_TOOLS and data["role"] not in READ_ONLY
+            and not data["owner"].get("supervisedVerification") and not chef_controls(payload, data))
 
 
 def denial(payload):
     data = payload.get("han_worker")
     if not data:
         return ""
-    from chef.guards import mission, questions
+    from chef.guards import questions
 
     tool = str(payload.get("tool_name") or "")
     inputs = payload.get("tool_input") or {}
-    if not isinstance(inputs, dict):
-        return "worker tool input must be an object"
-    command = str(inputs.get("command") or "")
-    if data["phase"] == "probe":
-        return "Chef worker guard probe denied"
     if data["phase"] != "work":
         return "worker context phase is invalid"
+    if ambient_shell(payload, data):
+        return ""
+    # A structured patch may use a native string payload. It is still a
+    # structured edit and uses the same scoped target extraction.
+    if not isinstance(inputs, dict) and not (tool in ("apply_patch", "ApplyPatch") and isinstance(inputs, str)):
+        return "worker tool input must be an object"
+    command = str(inputs.get("command") or "") if isinstance(inputs, dict) else ""
     if data["owner"].get("supervisedVerification") and tool in ("Bash", "PowerShell", "ChefVerification"):
         return "registered verification runs once through the Chef supervisor"
     if tool in ("Agent", "Task", "spawn_subagent") or tool.endswith("spawn_agent"):
         return "role workers cannot delegate more work"
-    if inputs.get("run_in_background"):
+    if isinstance(inputs, dict) and inputs.get("run_in_background"):
         return "role workers cannot detach background commands"
-    from chef.guards.commands import control_invocation, readonly, single_control_invocation
+    from chef.guards.commands import readonly, single_control_invocation
     from chef.workers.read_operations import invocation_denial as read_query_denial, native_read_denial, readonly_shell_denial
 
     read_query = read_query_denial(payload)
@@ -168,7 +206,7 @@ def denial(payload):
     if read_scope:
         return read_scope
     control_read = read_query is not None
-    controls = control_invocation(command, tool)
+    controls = chef_controls(payload, data)
     if controls and not control_read:
         from chef.workers.verification import permitted, invocation_denial, control_read_denial
 
@@ -198,7 +236,7 @@ def denial(payload):
             if read_denial:
                 return read_denial
             control_read = True
-    if not control_read:
+    if tool in SHELL_TOOLS and not control_read:
         read_scope = readonly_shell_denial(payload)
         if read_scope:
             return read_scope
@@ -209,10 +247,11 @@ def denial(payload):
         allowed.update(("Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch", "ApplyPatch"))
     if tool not in allowed:
         return "tool is outside the assigned worker role; the requested operation is not an available read capability"
+    if tool in SHELL_TOOLS:
+        # Explicit Chef controls and scoped reads were validated above by their
+        # own interfaces. Do not judge their shell text again in an extension.
+        return ""
     targets = questions.tool_targets(payload)
-    if command:
-        paths, trees = questions.shell_targets(command, tool, payload["cwd"], mission)
-        targets.extend(paths + trees)
     for target in targets:
         path = os.path.realpath(os.path.join(payload["cwd"], target))
         if not inside_real_root(data["cwd"], path):

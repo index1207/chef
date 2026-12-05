@@ -47,6 +47,7 @@ def test_worker_inspection_validates_existing_config_without_global_writes(proje
     source.parent.mkdir(parents=True)
     source.write_text(json.dumps(role_settings.initial_config()), encoding="utf-8")
     before = snapshot(source.parent.parent)
+    workspace_before = snapshot(root)
     monkeypatch.setattr(role_settings, "ensure_global", lambda **_: pytest.fail("worker initialized global configuration"))
     if command == "query":
         argv = ["query", "exists", "--path", "optional.txt"]
@@ -57,6 +58,20 @@ def test_worker_inspection_validates_existing_config_without_global_writes(proje
         argv.extend(["--runtime", "codex", "--project", str(root), "--mission", "garden"])
     assert unified.main(argv) == 0
     assert snapshot(source.parent.parent) == before
+    assert snapshot(root) == workspace_before
+
+
+def test_worker_mission_context_rejects_another_mission_without_writes(project, capsys):
+    root, source = project
+    source.parent.mkdir(parents=True)
+    source.write_text(json.dumps(role_settings.initial_config()), encoding="utf-8")
+    home_before = snapshot(source.parent.parent)
+    workspace_before = snapshot(root)
+    assert unified.main(["mission", "context", "--runtime", "codex",
+                         "--project", str(root), "--mission", "other"]) == 1
+    assert "require explicit --mission garden" in capsys.readouterr().err
+    assert snapshot(source.parent.parent) == home_before
+    assert snapshot(root) == workspace_before
 
 
 @pytest.mark.parametrize("state", ["missing", "incomplete", "invalid"])

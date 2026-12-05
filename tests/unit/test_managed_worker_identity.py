@@ -80,6 +80,22 @@ def test_frozen_brief_cannot_disappear_from_project_authority(live):
     assert identity.from_hook(payload)["inputs"] == {"brief.json": "c" * 64}
 
 
+def test_native_startup_requires_the_running_reservation_before_recording(live):
+    data, record, _ = live
+    marker = Path(data["contextPath"]).parent / identity.SESSION_FILE
+    marker.unlink()
+    start = {"hook_event_name": "SessionStart", "session_id": "native-worker", "cwd": data["cwd"]}
+    record["status"] = "completed"
+    with pytest.raises(ValueError, match="reservation expired"):
+        context.normalize(start, "codex")
+    assert not marker.exists()
+    record["status"] = "running"
+    assert context.normalize(start, "codex")["chef_worker_session"] == "native-worker"
+    with pytest.raises(ValueError, match="session changed"):
+        context.normalize({**start, "session_id": "different-worker"}, "codex")
+    assert identity.observed_session(data) == "native-worker"
+
+
 def test_worker_cannot_issue_a_supervisor_phase(live, monkeypatch):
     _, _, payload = live
     monkeypatch.setattr(identity.os, "getppid", lambda: 41)

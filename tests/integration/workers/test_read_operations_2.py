@@ -53,8 +53,9 @@ def test_codex_core_environment_delivers_only_the_bound_context_to_query_childre
         assert policy["set"]["EXISTING_VALUE"] == "unchanged"
         assert policy["set"][backends.context.ENV] == kwargs["env"][backends.context.ENV] == str(directory / "context.json")
         data = json.loads(Path(policy["set"][backends.context.ENV]).read_text(encoding="utf-8"))
-        Path(data["ready"]).write_text(data["digest"], encoding="utf-8")
-        Path(data["guardReady"]).write_text(data["digest"], encoding="utf-8")
+        monkeypatch.setattr(backends.context, "read", lambda: data)
+        backends.context.normalize({"hook_event_name": "SessionStart", "session_id": "test-thread", "cwd": worker["cwd"]},
+                                   "codex")
         phases.append(data["phase"])
         if data["phase"] == "work":
             core_keys = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "LOCALAPPDATA"}
@@ -83,7 +84,7 @@ def test_codex_core_environment_delivers_only_the_bound_context_to_query_childre
     monkeypatch.setattr(backends.process, "run", fake_codex)
     result = backends.run("codex", "researcher", "Read the fictional chapter.", cwd=worker["cwd"],
                           owner=owner, settings=settings, context_dir=directory, timeout=10)
-    assert result["ok"] and phases == ["probe", "work"]
+    assert result["ok"] and phases == ["work"]
 
 
 
@@ -114,8 +115,9 @@ def test_external_verifier_receives_the_bound_argv_and_frozen_read_scope(worker,
         data = json.loads(Path(kwargs["env"][backends.context.ENV]).read_text())
         assert data["pid"] == os.getpid()
         assert data["readOperations"]["sources"] == {str(reference.resolve()): digest(reference)}
-        Path(data["ready"]).write_text(data["digest"])
-        Path(data["guardReady"]).write_text(data["digest"])
+        monkeypatch.setattr(backends.context, "read", lambda: data)
+        backends.context.normalize({"hook_event_name": "SessionStart", "session_id": data["expectedSession"],
+                                    "cwd": worker["cwd"]}, "claude")
         if data["phase"] == "work":
             actual, _ = json.JSONDecoder().raw_decode(prompt.split("exactly this argv: ", 1)[1])
             expected = [data["readOperations"]["entrypoint"]["python"], str(verification.UNIFIED), "verify", "V1",
@@ -130,8 +132,8 @@ def test_external_verifier_receives_the_bound_argv_and_frozen_read_scope(worker,
     result = backends.run("claude", "verifier", "Verify assigned inputs.", cwd=worker["cwd"], owner=owner,
                           settings=settings, context_dir=tmp_path / "attempt", timeout=10)
     assert result["ok"]
-    assert "do not add shell" in prompts[1]
-    assert (tmp_path / "attempt/prompt.txt").read_text(encoding="utf-8") == prompts[1]
+    assert len(prompts) == 1 and "do not add shell" in prompts[0]
+    assert (tmp_path / "attempt/prompt.txt").read_text(encoding="utf-8") == prompts[0]
 
 from tests.support import scenario
 from tests.integration.workers.read_setup import make_worker

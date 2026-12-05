@@ -50,13 +50,12 @@ def test_codex_verifier_sandbox_grants_only_its_validated_project_cache(worker, 
     argv = backends.command(*args, worker_data=worker)
     assert argv[argv.index("--sandbox") + 1] == "workspace-write"
     assert [argv[index + 1] for index, value in enumerate(argv) if value == "--add-dir"] == [str(expected)]
-    for role in ("verifier", "researcher", "dev-medium"):
-        for probe in (False, True):
-            if role == "verifier" and not probe:
-                continue
-            argv = backends.command("codex", "fixture-cli", role, config, worker["cwd"], tmp_path, {},
-                                    probe=probe, worker_data=worker)
-            assert "--add-dir" not in argv
+    for role in ("researcher", "dev-medium"):
+        argv = backends.command("codex", "fixture-cli", role, config, worker["cwd"], tmp_path, {},
+                                worker_data=worker)
+        assert "--add-dir" not in argv
+    supervised = {**worker, "owner": {**worker["owner"], "supervisedVerification": True}}
+    assert "--add-dir" not in backends.command(*args, worker_data=supervised)
     with pytest.raises(ValueError, match="sandbox project differs"):
         verification.writable_directories(worker, str(other))
     with pytest.raises(ValueError, match="sandbox project differs"):
