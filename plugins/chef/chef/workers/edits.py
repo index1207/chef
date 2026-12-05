@@ -69,6 +69,10 @@ def authorize(data, cwd, path, content):
                "tool_name": "Write", "tool_input": {"file_path": str(path), "content": content or "",
                                                        "operation": "delete" if content is None else "write"},
                "han_worker": data}
+    if owner.get("lease"):
+        from chef.workers.identity import attempt_actor, observed_session
+
+        payload.update(agent_id=attempt_actor(data), chef_worker_session=observed_session(data))
     denied = context.denial(payload) or mission.decide(payload).deny
     if denied:
         raise ValueError("proposed edit guard denied: " + denied)

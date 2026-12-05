@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import tomllib
 import uuid
 from pathlib import Path
@@ -22,6 +23,7 @@ from chef.workers import context, edits, observations, process, read_operations,
 from chef.roles import bindings
 
 RUNTIMES = ("claude", "grok", "codex")
+REGISTERED_VERIFICATION = "verify.registered"
 ALIASES = bindings.ALIASES
 ROLES = bindings.ROLES
 PROBE_INSTRUCTIONS = (
@@ -250,7 +252,8 @@ def tools_for(role):
     return tools
 
 
-def candidates(adapter, cwd, role, *, native=None, host_tools=(), allowed_runtimes=RUNTIMES):
+def candidates(adapter, cwd, role, *, native=None, host_tools=(), allowed_runtimes=RUNTIMES,
+               bound_verification=False):
     settings = bindings.settings(adapter, cwd, runtimes=allowed_runtimes)
     result = []
     definitions = settings.get("resolvedProfiles")
@@ -291,6 +294,9 @@ def candidates(adapter, cwd, role, *, native=None, host_tools=(), allowed_runtim
                     if role_name(role) in ("dev-small", "dev-medium"):
                         item["tools"].append("Delete")
                     item["capabilities"] = list(item["tools"])
+                if bound_verification and role_name(role) == "verifier":
+                    item["tools"] = [tool for tool in item["tools"] if tool not in ("Bash", "PowerShell")]
+                    item["capabilities"] = [*item["tools"], REGISTERED_VERIFICATION]
             item.update(available=True, model=config["model"], effort=config["effort"])
             item["capabilities"].extend(read_operations.capabilities(
                 item["tools"], read_contract["queries"], structured=not use_native))
@@ -409,10 +415,13 @@ def rate_limit_evidence(stdout):
 
 
 def command(runtime, executable, role, config, cwd, directory, settings, *, probe=False, worker_data=None):
+    supervised = bool(worker_data and worker_data.get("owner", {}).get("supervisedVerification"))
     if probe:
         config = {**config, "instructions": PROBE_INSTRUCTIONS}
     if runtime == "claude":
         tools = ["Bash"] if probe else [tool for tool in tools_for(role) if tool not in ("apply_patch", "PowerShell")]
+        if supervised and not probe:
+            tools = [tool for tool in tools if tool != "Bash"]
         effective = directory / "settings.json"
         claude.write_settings(effective, tools, {"forceLoginMethod": "claudeai"})
         argv = claude.command_for(executable, role, config, settings_path=effective, probe=probe, tools=tools)
@@ -420,10 +429,10 @@ def command(runtime, executable, role, config, cwd, directory, settings, *, prob
         return argv + ["--resume" if config.get("resume") and not probe else "--session-id", config["session"]]
     if runtime == "codex":
         argv = [executable, "--no-daemon", "exec", "--json", "--color", "never", "--enable", "hooks",
-                "--disable", "multi_agent", "--sandbox", "read-only" if probe or role in context.READ_ONLY else "workspace-write",
+                "--disable", "multi_agent", "--sandbox", "read-only" if probe or supervised or role in context.READ_ONLY else "workspace-write",
                 "--skip-git-repo-check", "-C", cwd, "-c", 'model_provider="openai"',
                 "-c", 'forced_login_method="chatgpt"', "-c", "developer_instructions=" + json.dumps(config["instructions"])]
-        if not probe and role == "verifier" and worker_data and worker_data.get("owner", {}).get("verification"):
+        if not probe and not supervised and role == "verifier" and worker_data and worker_data.get("owner", {}).get("verification"):
             from chef.workers.verification import writable_directories
 
             for path in writable_directories(worker_data, cwd):
@@ -447,7 +456,7 @@ def command(runtime, executable, role, config, cwd, directory, settings, *, prob
             "--tools", ",".join(tools),
             "--resume" if config.get("resume") and not probe else "--session-id", config["session"]]
     if os.name != "nt":
-        argv.extend(("--sandbox", "read-only" if probe or role in context.READ_ONLY else "workspace"))
+        argv.extend(("--sandbox", "read-only" if probe or supervised or role in context.READ_ONLY else "workspace"))
     for tool in tools:
         argv.extend(("--allow", tool))
     argv.extend(("--deny", "MCPTool(*)"))
@@ -465,10 +474,50 @@ def command(runtime, executable, role, config, cwd, directory, settings, *, prob
     return argv
 
 
+def run_registered_verification(data, *, duration, directory, cancelled=None, on_start=None):
+    """Run a single frozen Chef plan with no shell tools exposed to the worker."""
+    from chef.verification.contracts import VerificationError
+    from chef.workers.verification import invocation, supervisor_result, supervisor_result_path
+
+    if data.get("phase") != "work" or data.get("verificationStatus") != "running":
+        raise ValueError("registered verifier is not in its execution phase")
+    target = supervisor_result_path(data)
+    if target.exists() or target.is_symlink():
+        raise ValueError("registered verifier already has an interpreter result")
+    deadline = time.monotonic() + duration
+    argv = invocation(data)
+    cwd = data["cwd"]
+    if duration <= 0:
+        raise subprocess.TimeoutExpired(argv, duration)
+    payload = {"tool_name": "ChefVerification", "cwd": cwd, "tool_input": {"argv": argv}}
+    reason = context.project_denial(payload, data, supervisor=True)
+    if reason:
+        raise ValueError(reason)
+    if cancelled and cancelled():
+        raise process.Cancelled("registered verification cancelled before execution")
+    # Execute as the owner with the frozen scope, never with the model account's HOME or auth.
+    env = python_environment({**environment(data["owner"]["runtime"], cwd), context.ENV: data["contextPath"]},
+                             cache_root=directory / "interpreters")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(argv, duration)
+    attempted = process.run(argv, "", cwd=cwd, env=env, timeout=remaining, cancelled=cancelled, on_start=on_start)
+    atomic_write_text(directory / "verification.stdout.log", attempted.stdout)
+    atomic_write_text(directory / "verification.stderr.log", attempted.stderr)
+    if cancelled and cancelled():
+        raise process.Cancelled("registered verification cancelled before accepting its result")
+    try:
+        return supervisor_result(data, attempted.returncode)
+    except VerificationError as error:
+        raise ValueError("registered verification did not produce authentic evidence: " + str(error)) from error
+
+
 def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, context_dir,
         cancelled=None, on_start=None):
     settings = settings or {}
     role = role_name(role)
+    supervised = bool(role == "verifier" and owner.get("supervisedVerification"))
+    deadline = time.monotonic() + timeout if supervised else None
     config = role_config(runtime, role, settings)
     policy = role_policy(config)
     if owner.get("expectedPolicy") and owner["expectedPolicy"] != policy:
@@ -496,7 +545,7 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
             "guard": settings.get("guardCommand"), "contextPath": str(context_path),
             "cancelPath": str(owner.get("cancelPath") or durable_directory / "cancel.json")}
     data["readOperations"] = read_operations.bind(settings, cwd)
-    if role == "verifier" and owner.get("verification"):
+    if role == "verifier" and owner.get("verification") and not supervised:
         from chef.workers.verification import invocation
 
         prompt += ("\nExecute the registered verification using exactly this argv: "
@@ -505,6 +554,10 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
                      "pipes, command chains or additional options. Return its receipt and observed result.")
     context_path.write_text(json.dumps(data), encoding="utf-8")
     context_path.chmod(0o600)
+    if owner.get("lease"):
+        from chef.workers.identity import bind_context
+
+        bind_context(data)
     env = python_environment({**environment(runtime, cwd, settings), context.ENV: str(context_path)},
                              cache_root=directory / "interpreters")
     active_path = Path(owner["state"]) / "ACTIVE"
@@ -529,8 +582,9 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
             repeated = blocker.exists() and json.loads(blocker.read_text(encoding="utf-8")).get("count", 0) >= 2
             return repeated or bool(cancelled and cancelled())
 
+        remaining = timeout if deadline is None else deadline - time.monotonic()
         result = process.run(argv, text if runtime != "grok" else "", cwd=cwd, env=env,
-                             timeout=min(timeout, 120) if probe else timeout, cancelled=should_stop, on_start=on_start)
+                             timeout=min(remaining, 120) if probe else remaining, cancelled=should_stop, on_start=on_start)
         label = "probe" if probe else "work"
         atomic_write_text(durable_directory / (label + ".stdout.jsonl"), result.stdout)
         atomic_write_text(durable_directory / (label + ".stderr.log"), result.stderr)
@@ -555,6 +609,22 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
         Path(data["ready"]).unlink()
         data["phase"] = "work"
         context_path.write_text(json.dumps(data), encoding="utf-8")
+        context.project_lifecycle(data, "ChefWorkerPrepare")
+        evidence = None
+        if supervised:
+            data["verificationStatus"] = "running"
+            context_path.write_text(json.dumps(data), encoding="utf-8")
+            try:
+                evidence = run_registered_verification(data, duration=deadline - time.monotonic(),
+                                                       directory=durable_directory, cancelled=cancelled, on_start=on_start)
+            finally:
+                data["verificationStatus"] = "finished"
+                context_path.write_text(json.dumps(data), encoding="utf-8")
+            if active_path.read_bytes() != protected:
+                raise ValueError("protected state changed during registered verification")
+            prompt += ("\nChef already executed this unit's registered verification. Do not execute it again. "
+                       "Summarize the interpreter-owned evidence without changing its outcome: "
+                       + json.dumps(evidence, ensure_ascii=False))
         try:
             completed = execute(prompt, False)
         except process.Cancelled:
@@ -563,8 +633,13 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
                 raise
             blocked = json.loads(blocker.read_text(encoding="utf-8"))
             return {"ok": False, "runtime": runtime, "errorCode": "guard_blocked", "error": blocked["reason"],
-                    "blocked": blocked, "result": "Stopped after repeated guard denials; inspect the recorded command and scope."}
+                    "blocked": blocked, "result": "Stopped after repeated guard denials; inspect the recorded command and scope.",
+                    **({"verification": evidence} if evidence is not None else {})}
         result = parse_result(runtime, completed, role, final_message=bool(owner.get("structuredReview")))
+        if evidence is not None:
+            result["verification"] = evidence
+            if evidence["status"] != "pass" and result.get("ok") is True:
+                result.update(ok=False, errorCode="verification_failed", error="registered verification did not pass")
         if cancelled and cancelled():
             raise process.Cancelled("worker cancelled before accepting result")
         if role_policy(role_config(runtime, role, settings)) != policy:
@@ -578,6 +653,8 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
             raise ValueError("worker implementation changed during execution")
         if result["ok"] and runtime == "grok" and role in ("dev-small", "dev-medium"):
             result["result"] = edits.apply(result["result"], cwd=cwd, before=before, data=data, directory=durable_directory)
+        if result["ok"]:
+            context.project_lifecycle(data, "ChefWorkerFinalize")
         result.update(model=config["model"], effort=config["effort"], isolation="cooperative-hooks")
         if runtime == "grok":
             result["isolation"] = "read-tools-with-validated-edit-application"

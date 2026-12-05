@@ -40,10 +40,15 @@ query CLI 경로와 Python 이미지도 파견 시 고정한 경로·해시로 �
 Windows Python interpreter가 공식 AppExecutionAlias이면 예외로 허용한다. 이 경우 정확한 alias 경로와 등록 시 `lstat`의
 파일 크기·reparse tag를 고정하고 실행 때 다시 확인한다.
 
-후보의 logical capabilities는 `read.file`, `read.exists`, `read.search`, `query:<provider ID>`다. 프로젝트 provider 조회는
+후보의 logical capabilities는 `read.file`, `read.exists`, `read.search`, `query:<provider ID>`, `verify.registered`다. 프로젝트 provider 조회는
 정식 query context와 shell 도구가 있는 외부 worker만 광고한다. native 역할과 shell 없는 backend에는 해당 capability를
 광고하지 않으며, 필요한 capability를 충족하지 못하는 후보는 파견 전에 제외한다. native 파일 도구와 실제 유료 worker 실행
 검증은 함수 수준의 capability 검사와 구분한다.
+
+등록된 계획이 있는 관리형 검증에서는 `verify.registered`를 선택한다. Chef supervisor가 저장된 단위·소유자·프로젝트와
+계획 해시를 고정하고, 프로젝트 가드의 판정을 받은 공식 verify argv를 stdin 입력 없이 실행한다. 모델 워커는 그 결과와
+실제 receipt를 받아 해석하며, 일반 Bash나 PowerShell 실행 권한은 부여되지 않는다. 명시적으로 셸 도구가 필요한 요청은
+등록 검증 capability와 같은 것으로 처리하지 않는다. 모델의 성공 보고는 검증 실패나 누락된 실행 증거를 바꾸지 않는다.
 
 워커 조정 namespace는 전역 Chef config와 같은 user root 아래의 물리 프로젝트 identity로 정한다. `worker.py --home`은
 registry 파일 위치만 바꾸며 프로젝트별 조정 namespace나 admission을 분리하지 않는다. worker CLI는 누락된 전역 config를

@@ -603,10 +603,16 @@ def cmd_plan_save(ctx, args):
     return [json.dumps(result, ensure_ascii=False)]
 
 
-def verification_plan(ctx, args, *, with_path=False):
+def verification_plan(ctx, args, *, with_path=False, frozen=None):
     row = verification_row(ctx, args.id)
     path = args.plan if args.plan is not None else managed_plans.path_for(ctx.folder, row)
-    plan = verification.load_plan(ctx.project, path, verification_grades(ctx))
+    if frozen is None:
+        plan = verification.load_plan(ctx.project, path, verification_grades(ctx))
+    else:
+        bound, source = frozen
+        if bound["owner"].get("unitContract") != unit_contracts.identity(row):
+            raise StateError("supervised verification unit brief changed after assignment")
+        plan = verification.validate_plan(ctx.project, source, verification_grades(ctx))
     if "referenceBundle" in plan:
         try:
             reference_bundle.require_current(ctx.project, plan["referenceBundle"])
@@ -751,11 +757,14 @@ def cmd_handoff(ctx, args):
 
 
 def cmd_verify(ctx, args):
+    from chef.workers.verification import publish_supervisor_result, supervisor_plan
+
     require_folder(ctx)
     require_unit(read_table(ctx.path(UNITS_FILE), UNIT_HEADER), args.id)
     with execution.unit_execution_lock(ctx.folder, args.id):
+        bound = supervisor_plan(ctx, args)
         try:
-            plan = verification_plan(ctx, args)
+            plan = verification_plan(ctx, args) if bound is None else verification_plan(ctx, args, frozen=bound)
             if getattr(args, "coordinator", False):
                 plan_policy.require_coordinator_eligible(ctx.project, plan, settings=ctx.adapter.get("verify"))
         except verification.VerificationError as error:
@@ -777,6 +786,8 @@ def cmd_verify(ctx, args):
             settings=ctx.adapter.get("verify"),
             unit_lock_held=True,
         )
+        if bound is not None:
+            publish_supervisor_result(bound[0], path, receipt, reused)
     args.exit_code = FAILED
     if receipt["status"] == "pass":
         args.exit_code = OK

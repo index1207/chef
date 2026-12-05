@@ -9,18 +9,27 @@ from pathlib import Path
 
 from chef.infrastructure.fingerprints import execution_digest as implementation_digest
 from chef.infrastructure.locking import process_alive
-from chef.infrastructure.paths import inside_real_root, same_path
+from chef.infrastructure.paths import inside_real_root, is_link, same_path
 
 ENV = "CHEF_WORKER_CONTEXT"
 PROBE = "echo han-mission open chef-worker-probe"
 READ_ONLY = ("researcher", "code-reviewer", "reviewer-small")
+PROJECT_LIFECYCLE_TIMEOUT = 330
 
 
 def read():
     path = os.environ.get(ENV)
     if not path:
         return None
-    value = json.loads(Path(path).read_text(encoding="utf-8"))
+    source = Path(path)
+    if not source.is_absolute() or is_link(source):
+        raise ValueError("worker context must be an absolute, non-link file")
+    value = json.loads(source.read_text(encoding="utf-8"))
+    registered = value.get("contextPath")
+    if value.get("owner", {}).get("lease") and (
+            not isinstance(registered, str) or not Path(registered).is_absolute()
+            or os.path.normcase(os.path.abspath(source)) != os.path.normcase(os.path.abspath(registered))):
+        raise ValueError("worker context was read from a different file than the live registration")
     if (value.get("schema") != 1 or not process_alive(value["pid"])
             or value.get("digest") != implementation_digest()):
         raise ValueError("expired or incompatible Chef worker context")
@@ -56,11 +65,62 @@ def normalize(payload, runtime):
                 if not same_path(target, data["cwd"]) and not inside_real_root(data["cwd"], target):
                     raise ValueError("worker tool working directory escaped its workspace")
     if payload.get("hook_event_name") == "SessionStart":
+        if data["phase"] == "work" and data["owner"].get("lease"):
+            from chef.workers.identity import remember_session
+
+            remember_session(data, payload.get("session_id"))
         Path(data["ready"]).write_text(data["digest"], encoding="utf-8")
     owner = data["owner"]
+    actor, session = "chef-" + data["backend"] + "-worker", None
+    if owner.get("lease"):
+        from chef.workers.identity import attempt_actor, observed_session
+
+        actor = attempt_actor(data)
+        if data["phase"] == "work":
+            session = observed_session(data)
+            if payload.get("session_id") != session:
+                raise ValueError("native hook session differs from the observed worker")
     return {**payload, "session_id": owner["session"], "han_runtime": owner["runtime"],
-            "agent_id": "chef-" + data["backend"] + "-worker", "cwd": cwd,
+            "agent_id": actor, "cwd": cwd, "chef_worker_session": session,
             "han_worker": data}
+
+
+def project_denial(payload, data, *, supervisor=False):
+    """Execute the workspace's fixed policy without passing lease credentials on stdin."""
+    from chef.guards.policy import command_denial
+
+    argv = data.get("guard")
+    if not argv:
+        return ""
+    if not isinstance(argv, list) or any(not isinstance(arg, str) or not arg for arg in argv):
+        return "invalid managed worker project policy command"
+    owner = data["owner"]
+    request = {key: value for key, value in payload.items() if key not in ("han_worker", "han_hermes_worker")}
+    if owner.get("lease"):
+        from chef.workers import identity
+
+        try:
+            if supervisor:
+                identity.verify_supervisor_argv(data, request)
+            elif request.get("tool_name") in identity.SUPERVISOR_OPERATIONS:
+                return "the worker cannot invoke a supervisor-only tool"
+            request.update(session_id=owner["session"], agent_id=identity.attempt_actor(data),
+                           chef_worker_session=None if supervisor else identity.observed_session(data))
+        except (OSError, ValueError) as error:
+            return str(error)
+    env = {**os.environ, ENV: str(data["contextPath"])} if data.get("contextPath") else None
+    timeout = PROJECT_LIFECYCLE_TIMEOUT if supervisor and request.get("tool_name") in (
+        "ChefWorkerPrepare", "ChefWorkerFinalize") else 45
+    return command_denial(argv, request, request.get("cwd") or data["cwd"], env=env, timeout=timeout,
+                          messages={"error": "worker policy unavailable: ", "failed": "worker policy failed: ",
+                                    "json": "invalid worker policy response", "denied": "worker policy: "})
+
+
+def project_lifecycle(data, operation):
+    if data["owner"].get("lease") and data.get("guard") and data["role"] in ("dev-small", "dev-medium"):
+        denied = project_denial({"tool_name": operation, "tool_input": {}, "cwd": data["cwd"]}, data, supervisor=True)
+        if denied:
+            raise ValueError(denied)
 
 
 def acknowledge(payload, denied):
@@ -82,7 +142,6 @@ def denial(payload):
     if not data:
         return ""
     from chef.guards import mission, questions
-    from chef.runtimes.hermes.workers import project_denial
 
     tool = str(payload.get("tool_name") or "")
     inputs = payload.get("tool_input") or {}
@@ -93,6 +152,8 @@ def denial(payload):
         return "Chef worker guard probe denied"
     if data["phase"] != "work":
         return "worker context phase is invalid"
+    if data["owner"].get("supervisedVerification") and tool in ("Bash", "PowerShell", "ChefVerification"):
+        return "registered verification runs once through the Chef supervisor"
     if tool in ("Agent", "Task", "spawn_subagent") or tool.endswith("spawn_agent"):
         return "role workers cannot delegate more work"
     if inputs.get("run_in_background"):
@@ -166,5 +227,4 @@ def denial(payload):
         files = data["owner"].get("files", [])
         if files and not any(same_path(path, os.path.join(data["cwd"], item)) for item in files):
             return "worker write is outside the assigned files"
-    legacy = {**data, "guard": data.get("guard")}
-    return project_denial({**payload, "han_hermes_worker": legacy})
+    return project_denial(payload, data)

@@ -294,9 +294,9 @@ def prepare(value, *, _health_checked=False, lock_context=None, admission_contex
         role_settings.validate_role(owner["runtime"], config, "hostRoleSettings." + name, stage=True)
         if set(config) != {"model", "effort"}:
             raise ValueError("hostRoleSettings requires model and effort")
-    if (request.get("managedExecution") and request["verification"]
-            and not {"Bash", "PowerShell"}.intersection(request["requiredTools"])):
-        request["requiredTools"].append("Bash")
+    if request.get("managedExecution") and request["verification"]:
+        if backends.REGISTERED_VERIFICATION not in request["requiredCapabilities"]:
+            request["requiredCapabilities"].append(backends.REGISTERED_VERIFICATION)
     for name in request["files"]:
         target = Path(project, name)
         if paths.same_path(target, owner["state"]) or paths.inside_real_root(owner["state"], target):
@@ -381,7 +381,8 @@ def available_candidates(adapter, request, owner):
     candidates = backends.candidates({**adapter, "workers": selected_settings, "roles": effective_roles(adapter, request)},
                                     request["project"], request["role"],
                                     native=native_runtime, host_tools=request["hostTools"],
-                                    allowed_runtimes=allowed)
+                                    allowed_runtimes=allowed,
+                                    bound_verification=bool(request.get("managedExecution") and request.get("verification")))
     candidates = [candidate for candidate in candidates if candidate["runtime"] in allowed]
     for candidate in candidates:
         candidate.setdefault("roles", [request["role"]])
@@ -631,6 +632,9 @@ def supervise(key, token, *, store=None):
         if snapshot(request["project"], request["files"]) != request["beforeFiles"]:
             raise ValueError("worker output files changed before launch")
         owner.update(files=request["files"], inputPaths=request["inputPaths"], verification=request.get("verification"))
+        owner.update(unit=request["unit"], adapterDigest=request["adapterDigest"],
+                     lease={"key": key, "token": token, "store": str(store.root)},
+                     supervisedVerification=bool(request.get("managedExecution") and request.get("verification")))
         if request.get("reviewBinding"):
             owner["structuredReview"] = True
         owner["cancelPath"] = str(directory / "cancel.json")

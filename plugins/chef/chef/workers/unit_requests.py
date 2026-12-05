@@ -11,7 +11,7 @@ from chef.workers import controller
 from chef.workers.review_results import REVIEW_ROLES
 
 
-def build(args):
+def build(args, *, managed=False):
     if not args.role or not args.runtime or not args.session or not args.request_id:
         raise ValueError("unit dispatch requires --role, --runtime, --session and --request-id")
     if args.stored_brief:
@@ -51,8 +51,9 @@ def build(args):
         plan_path = managed_plans.path_for(folder, row)
         request["verificationPlan"] = plan_path
         request["inputPaths"].extend(controller.read_json(plan_path)["inputs"])
-        request["prompt"] += (
-            f"\nRun the bound plan with chef verify {args.unit} --runtime {args.runtime} "
-            f'--plan "{plan_path}". Return the resulting receipt path.'
-        )
+        if not managed:
+            request["prompt"] += (
+                f"\nRun the bound plan with chef verify {args.unit} --runtime {args.runtime} "
+                f'--plan "{plan_path}". Return the resulting receipt path.'
+            )
     return request

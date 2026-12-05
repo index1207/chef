@@ -115,7 +115,7 @@ def current(payload, args):
                    "ownerRuntime": payload["han_runtime"], "ownerSession": payload["session_id"]}
         controller.ownership(request)
         return request, {"active": active._asdict(), "adapter": controller.digest(adapter)}
-    request = unit_requests.build(supplied)
+    request = unit_requests.build(supplied, managed=True)
     request["managedExecution"] = True
     if args.role in ("code-reviewer", "reviewer-small"):
         request["recordReview"] = True

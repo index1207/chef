@@ -140,6 +140,8 @@ chef dispatch U1 --role researcher --retry
 
 읽기 역할은 Read·Grep·Glob 또는 허용된 literal 조회 명령을 사용한다. 임의 Python·셸 코드·리디렉션을 읽기 조회로 간주하지 않는다. 프로젝트의 추가 가드는 계속 적용된다. 정상 파견을 위해 문법·가드 소스를 조사하거나 파일을 손으로 조립해야 한다면 파견 오류다.
 
+`chef dispatch <단위> --role verifier`는 등록된 검증 계획을 Chef 실행기에 넘긴다. 실행기는 미션 소유자, 단위, 계획 해시를 확인하고 프로젝트 정책에 따라 검증한다. Claude·Codex·Grok에는 실제 검증 결과와 receipt가 전달되며 별도의 셸 실행을 요청하지 않는다. 모델 응답이 실행 결과를 대신하지 않는다.
+
 기존 `worker.py dispatch --request`·`native-result`와 key·token 기반 API는 이미 접수한 작업·기존 자동화를 수집하기 위한 호환 API로 유지한다. 새 코디네이터 절차에서 이 API를 구성하지 않는다. 저장소는 `CHEF_WORKERS_HOME` 또는 `~/.chef/workers`를 사용하며 기존 기록을 삭제·재접수하지 않는다. 중단된 작업의 부분 변경·프로세스를 확인한 뒤 `chef dispatch <단위> --role <역할> --reconcile`로 현재 상태의 검사 기록과 예약 해제를 요청한다. Chef가 근거 파일을 생성하며 살아 있는 실행이 있으면 거부한다. 새 시도는 그 뒤 `--retry`로 요청한다.
 
 ## 역할별 모델과 effort

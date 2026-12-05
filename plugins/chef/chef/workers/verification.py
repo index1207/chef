@@ -229,6 +229,93 @@ def permitted(script, arguments, data):
     return not invocation_denial(script, arguments, data)
 
 
+def supervisor_plan(ctx, args):
+    """Read exactly the plan bytes frozen by the dispatch, inside the child CLI."""
+    from chef.workers import context, controller, identity
+
+    if not os.environ.get(context.ENV):
+        return None
+    try:
+        data = context.read()
+        owner = data["owner"]
+        if not owner.get("supervisedVerification"):
+            return None
+        binding = owner["verification"]
+        if (data["role"] != "verifier" or data["phase"] != "work"
+                or data.get("verificationStatus") != "running"
+                or args.id != binding["unit"] or ctx.runtime != owner["runtime"]
+                or not same_literal_path(ctx.project, data["cwd"])
+                or not same_literal_path(ctx.folder, Path(owner["state"]) / owner["mission"])
+                or not args.plan or not same_literal_path(args.plan, binding["path"])
+                or getattr(args, "coordinator", False) or args.force):
+            raise ValueError("supervised verification differs from the registered owner, unit or operation")
+        if owner.get("adapterDigest") != controller.digest(ctx.adapter):
+            raise ValueError("supervised verification adapter changed after assignment")
+        if owner.get("lease"):
+            identity.from_hook({"tool_name": "ChefVerification", "cwd": data["cwd"],
+                                "tool_input": {"argv": invocation(data)}, "session_id": owner["session"],
+                                "agent_id": identity.attempt_actor(data)}, runtime=data["backend"])
+        raw = Path(binding["path"]).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != binding["sha256"]:
+            raise ValueError("verification plan changed after the worker was assigned")
+        plan = json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(plan, dict):
+            raise ValueError("verification plan must be an object")
+        return data, plan
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise StateError(str(error)) from error
+
+
+def supervisor_result_path(data):
+    return Path(data["contextPath"]).with_name("verification-result.json")
+
+
+def publish_supervisor_result(data, path, receipt, reused):
+    """Return interpreter-owned evidence rather than the worker's text."""
+    from chef.infrastructure.storage import atomic_write_json
+    from chef.verification.contracts import file_hash
+
+    atomic_write_json(supervisor_result_path(data), {"schema": 1, "receipt": str(Path(path).resolve()),
+                      "sha256": file_hash(path), "status": receipt["status"], "reused": reused}, durable=True)
+
+
+def supervisor_result(data, exit_code):
+    from chef.verification.contracts import VerificationError, file_hash
+    from chef.verification.receipts import validate_latest, validate_receipt
+
+    owner = data["owner"]
+    target = Path(supervisor_result_path(data))
+    binding = owner["verification"]
+    folder = (Path(owner["state"]) / owner["mission"]).resolve(strict=True)
+    result = read_json(target)
+    if set(result) != {"schema", "receipt", "sha256", "status", "reused"} or result.get("schema") != 1:
+        raise VerificationError("supervised verification result schema differs")
+    if not isinstance(result["receipt"], str) or not result["receipt"]:
+        raise VerificationError("supervised verification receipt path is missing")
+    path = Path(result["receipt"])
+    if (not path.is_absolute() or path.resolve(strict=True) != path or path.is_symlink()
+            or path.parent != folder / "verification" or file_hash(path) != result["sha256"]):
+        raise VerificationError("supervised verification receipt differs from interpreter output")
+    receipt = read_json(path)
+    if (receipt.get("schema") != 1 or receipt.get("unit") != binding["unit"]
+            or not same_literal_path(receipt.get("project", ""), data["cwd"])
+            or not same_literal_path(receipt.get("mission", ""), folder)
+            or result["status"] not in ("pass", "fail") or result["status"] != receipt.get("status")
+            or (exit_code == 0) != (result["status"] == "pass") or type(result["reused"]) is not bool):
+        raise VerificationError("supervised verification receipt has conflicting owner, unit or outcome")
+    validate_latest(folder, binding["unit"], path)
+    if result["status"] == "pass":
+        validate_receipt(data["cwd"], folder, binding["unit"], receipt)
+    if not isinstance(receipt.get("log"), str) or not receipt["log"]:
+        raise VerificationError("supervised verification log path is missing")
+    log = Path(receipt["log"])
+    if (not log.is_absolute() or log.resolve(strict=True) != log or log.parent != path.parent
+            or file_hash(log) != receipt.get("logHash")):
+        raise VerificationError("supervised verification log differs from the receipt")
+    return {**result, "log": str(log), "logSha256": receipt["logHash"],
+            "executionCounts": receipt.get("executionCounts", {})}
+
+
 def writable_directories(data, project):
     """The registered verifier's one project-scoped execution lease directory."""
     from contextvars import Context

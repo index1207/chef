@@ -132,7 +132,7 @@ def run_request(args):
         raise ValueError("expected the worker run operation")
     if not 0 <= args.wait_seconds <= 3600:
         raise ValueError("--wait-seconds must be 0..3600")
-    request = build(args)
+    request = build(args, managed=True)
     request["managedExecution"] = True
     if args.record_review or args.close_low:
         request["recordReview"] = True
