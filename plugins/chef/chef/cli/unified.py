@@ -19,6 +19,7 @@ STATE_GROUPS = (
 )
 GROUPS = {
     "dispatch": "chef.workers.dispatch",
+    "onboard": "chef.cli.onboard",
     "slots": "chef.slots.commands",
     "dashboard": "chef.dashboard.server",
     "doctor": "chef.cli.doctor",
@@ -102,7 +103,8 @@ def main(argv=None):
         return 0
     parsed = parser.parse_args(argv)
     command, args = parsed.command, parsed.args
-    if command != "doctor" and not any(value in ("--help", "-h") for value in args):
+    owns_config = command in ("config", "onboard") and not os.environ.get("CHEF_WORKER_CONTEXT")
+    if command != "doctor" and not owns_config and not any(value in ("--help", "-h") for value in args):
         from chef.infrastructure import user_config
         from chef.workers import role_settings
 

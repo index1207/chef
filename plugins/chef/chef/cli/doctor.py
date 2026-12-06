@@ -294,6 +294,18 @@ def check_registry(report, runtime):
     except (mission_guard.GuardOff, OSError, ValueError) as error:
         report.add("FAIL", "adapter", f"현재 프로젝트: {error}")
 
+    if located is not None:
+        from chef.infrastructure import configuration
+        from chef.infrastructure.errors import UsageError
+        from chef.slots.configuration import Config
+
+        try:
+            adapter = configuration.read_adapter(located.adapter_path, runtime)
+            if adapter.get("slots", {}).get("enabled"):
+                Config(located, adapter, runtime)
+        except (UsageError, ValueError, OSError) as error:
+            report.add("FAIL", "project", str(error))
+
     def check_current():
         if located is not None:
             check_adapter(report, "현재 프로젝트", located.adapter_path, [located.project], runtime)
@@ -369,17 +381,17 @@ def version_key(text):
     return tuple(int(part) if part.isdigit() else 0 for part in text.split("."))
 
 
-def check_versions(report):
+def check_versions(report, runtime=None):
     repo = repo_versions()
     claude, codex = installed_versions()
     if repo["marketplace"] and repo["claude"] and repo["marketplace"] != repo["claude"]:
         report.add(
             "FAIL", "version", f"plugin.json {repo['claude']} ≠ marketplace.json {repo['marketplace']}"
         )
-    if repo["claude"]:
+    if repo["claude"] and runtime in (None, "claude"):
         level = "OK" if claude == repo["claude"] else "WARN"
         report.add(level, "version", f"Claude chef 저장소 {repo['claude']} / 설치 {claude or '없음'}")
-    if repo["codex"]:
+    if repo["codex"] and runtime in (None, "codex"):
         latest = codex[-1] if codex else None
         level = "OK" if latest == repo["codex"] else "WARN"
         report.add(
@@ -470,9 +482,9 @@ def check_codex_agents(report):
     where = f"{registered_dir} (비교 기준 {source_dir})"
     if not (extra or registered):
         report.add(
-            "OK",
+            "WARN",
             "codex-agents",
-            f"{where}: chef 역할 등록 없음(미등록이면 Codex에서 chef 역할을 파견할 수 없음)",
+            f"{where}: 첫 조사 역할 미등록 — config register-native --runtime codex 실행 후 새 세션을 연다",
         )
         return
     missing = sorted(key for key in shipped if key not in registered)
@@ -665,9 +677,10 @@ def run(runtime):
         check_registry(report, runtime)
     except Exception as e:  # 점검 도구는 끝까지 출력
         report.add("FAIL", "registry", f"내부 오류 {type(e).__name__}: {e}")
-    check_versions(report)
+    check_versions(report, runtime)
     try:
-        check_codex_agents(report)
+        if runtime == "codex":
+            check_codex_agents(report)
     except OSError as e:
         report.add("WARN", "codex-agents", f"점검 실패 {type(e).__name__}: {e}")
     if runtime == "grok":
@@ -688,7 +701,7 @@ def main(argv=None, runtime="claude"):
     else:
         for row in report.rows:
             print(f"{row['level']} {row['area']}: {row['text']}")
-        print("결과: " + ("FAIL 있음" if report.failed else "문제 없음(WARN 은 확인만)"))
+        print("결과: " + ("FAIL 있음" if report.failed else "정적 점검 완료. WARN과 onboard 결과를 확인한다. 실제 파견은 미검증"))
     return 1 if report.failed else 0
 
 

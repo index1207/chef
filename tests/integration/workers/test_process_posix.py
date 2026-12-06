@@ -79,7 +79,8 @@ class NestedProcessContainment(unittest.TestCase):
 
     def test_missing_darwin_identity_fails_before_creating_a_child(self):
         with mock.patch.object(cli_containment, 'sys', SimpleNamespace(platform='darwin')):
-            with mock.patch.object(cli_containment, '_darwin_process_info', return_value=None):
+            with mock.patch.object(cli_containment, '_darwin_process_info', return_value=None), mock.patch.object(
+                    cli_containment, '_darwin_kinfo_for_pid', return_value=None):
                 with mock.patch.object(cli_process.subprocess, 'Popen') as spawn:
                     with self.assertRaises(cli_containment.ContainmentError):
                         cli_process.run([sys.executable, '-B', '-c', 'pass'], '', cwd='.', env=dict(os.environ), timeout=1)

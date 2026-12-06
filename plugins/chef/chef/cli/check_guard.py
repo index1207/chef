@@ -101,7 +101,7 @@ def evaluate(adapter_path, cases_path, runtime="claude"):
 
 
 def doctor():
-    names = ("python", "python3") if os.name == "nt" else ("python3", "python")
+    names = ("python",) if os.name == "nt" else ("python3", "python")
     for name in names:
         path = shutil.which(name)
         if not path:

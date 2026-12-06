@@ -13,5 +13,5 @@ description: 프로젝트를 조사해 $chef:chef-mission 이 쓰는 어댑터(a
 
 - 저장소 안 어댑터는 `<프로젝트>/.codex/orchestrator/`다. 레지스트리는 셸 `HAN_ADAPTERS_DIR` → `<CODEX_HOME>/config.toml` 또는 `~/.codex/config.toml`의 `[shell_environment_policy.set].HAN_ADAPTERS_DIR` → 저장소 직접 실행일 때 `<저장소>/adapters` 순이다. 새 설정 키를 만들지 않는다.
 - [공통 어댑터 계약](../chef-mission/references/adapter-schema.md)의 Codex 절을 따른다. 역할·준비 단계는 `runtimes.codex`에 두고 Claude 설정·메모리 준비와 AGENTS.md·Codex MCP 준비를 혼동하지 않는다.
-- [Codex 역할](../chef-mission/references/codex-roles.md)의 조사 지시를 받은 에이전트를 사용한다. 등록이 없으면 다른 에이전트로 대신하거나 역할 지시를 프롬프트로 넘기지 않고 사용자에게 알린다. research·review는 부모 상속, implement는 GPT-6.1 Sol / high, implementSmall·verify는 GPT-6 Luna / high다.
+- [Codex 역할](../chef-mission/references/codex-roles.md)의 조사 지시를 받은 에이전트를 사용한다. 등록이 없으면 다른 에이전트로 대신하거나 역할 지시를 프롬프트로 넘기지 않고 사용자에게 알린다. 최초 등록은 `config register-native --runtime codex`를 사용한다. 새 세션에서 역할 이름 인자를 확인하고, 실행할 모델·effort는 `config show --runtime codex`로 확인한다.
 - `runtimes.codex.roles.verify`는 `chef:verifier`이며 첫 슬롯은 `$chef:chef-slots create`다.

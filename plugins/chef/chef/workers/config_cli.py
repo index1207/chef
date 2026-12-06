@@ -1,4 +1,4 @@
-"""Inspect effective model settings and synchronize registered Codex role preferences."""
+"""Inspect effective model settings and register and synchronize Codex role preferences."""
 
 import argparse
 import json
@@ -12,7 +12,7 @@ from chef.infrastructure import configuration, user_config
 from chef.infrastructure.errors import UsageError
 from chef.infrastructure.storage import atomic_write_text
 from chef.locations import PLUGIN_ROOT
-from chef.workers import backends, role_settings
+from chef.workers import backends, codex_registration, role_settings
 
 
 def render(runtime, source, config):
@@ -60,6 +60,16 @@ def inspect(runtime=None, role=None, *, project=None, stage="initial"):
             }
             row = result["roles"][target][selected]
             try:
+                if target == "codex":
+                    bare = {key: value for key, value in settings.items() if key != "resolvedRoleDefinitions"}
+                    path, custom = backends.definition_path(target, selected, bare)
+                    if not custom:
+                        found = codex_registration.state(codex_registration.agents_directory() / path.name)
+                        row.update(nativeRegistration=found.removeprefix("conflict: "),
+                                   nativeRegistrationRequired=found != "registered")
+                        if found != "registered":
+                            row.update(nativeSettings=None, nativeObservationRequired=True, nativeSyncRequired=False)
+                            continue
                 registered = backends.native_settings(target, selected, settings)
                 bundled = backends.native_settings(target, selected, settings, registered=False)
                 row.update(nativeSettings=registered,
@@ -78,10 +88,13 @@ def sync_codex():
     preferences = user_config.path().read_bytes() if user_config.path().exists() else None
     prepared = role_settings.layers()
     planned = []
+    missing = []
+    unchanged = []
     for role in role_settings.ROLES:
         name = "chef-" + role + ".toml"
         target = directory / name
-        if not target.exists():
+        if not target.is_symlink() and not target.exists():
+            missing.append(str(target))
             continue
         if target.is_symlink() or not target.is_file():
             raise ValueError("registered Chef role must be a regular file: " + str(target))
@@ -94,6 +107,8 @@ def sync_codex():
         rendered = render("codex", current, config)
         if rendered != current:
             planned.append((target, current, rendered))
+        else:
+            unchanged.append(str(target))
     if (user_config.path().read_bytes() if user_config.path().exists() else None) != preferences:
         raise ValueError("global preferences changed during native role sync; retry")
     for target, before, rendered in planned:
@@ -101,8 +116,10 @@ def sync_codex():
             raise ValueError("registered Chef role changed during sync: " + str(target))
         atomic_write_text(target, rendered)
     return {"updated": [str(target) for target, _, _ in planned],
-            "reloadRequired": bool(planned),
-            "instruction": "Restart the Codex session after changing registered roles."}
+            "unchanged": unchanged, "missing": missing, "reloadRequired": bool(planned),
+            "instruction": ("Restart the Codex session after changing registered roles." if planned else
+                            "No registered role changed; sync-native never registers missing roles."
+                            + (" Run register-native --runtime codex to add them." if missing else ""))}
 
 
 def parser():
@@ -115,16 +132,22 @@ def parser():
     show.add_argument("--stage", choices=role_settings.STAGES, default="initial")
     sync = sub.add_parser("sync-native")
     sync.add_argument("--runtime", choices=("codex",), required=True)
+    register = sub.add_parser("register-native")
+    register.add_argument("--runtime", choices=("codex",), required=True)
     return result
 
 
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
-        value = (sync_codex() if args.command == "sync-native" else
-                 inspect(args.runtime, args.role, project=args.project, stage=args.stage))
+        if args.command == "register-native":
+            value = codex_registration.register(render)
+        elif args.command == "sync-native":
+            value = sync_codex()
+        else:
+            value = inspect(args.runtime, args.role, project=args.project, stage=args.stage)
         print(json.dumps(value, ensure_ascii=False))
-        return 0
+        return 1 if value.get("conflicts") else 0
     except (OSError, ValueError, KeyError, RuntimeError, UsageError, GuardOff) as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=False))
         return 1

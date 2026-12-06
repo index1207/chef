@@ -27,6 +27,8 @@ claude plugin install chef@chef --scope user
 
 ### Grok
 
+Claude와 같은 컴퓨터에서 처음 설치한다면 먼저 [설치 위치 설정](docs/install.md#claude-code와-함께-설치할-때)을 확인합니다. 같은 공개 소스의 마켓플레이스가 이미 등록돼 있으면 설치 단계부터 진행합니다.
+
 ```bash
 grok plugin marketplace add https://github.com/notdevblue/chef.git
 grok plugin install chef@chef --trust
@@ -43,6 +45,8 @@ Codex CLI, Claude Code, 또는 사용자가 구성한 JSONL 브리지를 선택�
 [Hermes 안내](plugins/chef/hermes/README.md)를 따르세요.
 
 ## 시작하기
+
+처음이면 [첫 파견 준비](docs/install.md#첫-파견-준비)에 따라 호스트·역할 등록·훅을 확인하고 조사 역할로 파일 하나를 읽습니다.
 
 프로젝트의 경로·도구·검증 방법을 담는 **어댑터**를 만든 뒤 미션을 시작합니다.
 Claude·Codex·Grok 미션은 기존 native 역할 도구를 바로 쓰거나 `python <plugin-root>/chef_cli.py dispatch <단위> --role <역할>`로 파견합니다. Chef가 저장된 브리프와 호스트 문맥을 사용하므로 파견용 JSON·세션 ID·결과 등록 명령을 만들지 않습니다. 자동 서비스·계정 선택과 외부 실행·수집은 짧은 dispatch가 담당하며, 같은 명령을 반복하면 기존 결과를 수집합니다. [파견·설정 계약](docs/cross-runtime-workers.md)을 참고하세요.

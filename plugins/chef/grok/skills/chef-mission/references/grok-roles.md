@@ -2,7 +2,7 @@
 
 native manifest는 `<plugin-root>/grok/agents` 폴더를 등록한다. 각 `.md` 파일의 YAML frontmatter가 역할·모델·effort를 정의한다.
 `grok inspect --json`의 실제 `agents` 목록에서 아래 여섯 이름과 정의 파일 경로를 확인한다.
-`plugins[].provides.agents`는 등록 폴더 수여서 이 플러그인에서는 1이다. 그것을 실제 역할 수로 읽지 않는다.
+실제 역할 수는 `agents`에서 이름과 원본 경로가 선택한 Chef 설치본에 속하는 항목으로 확인한다.
 
 | 미션 역할 | native subagent_type | 정의 파일 | effort |
 | --- | --- | --- | --- |
@@ -13,7 +13,7 @@ native manifest는 `<plugin-root>/grok/agents` 폴더를 등록한다. 각 `.md`
 | review, audit | `chef:code-reviewer` | `grok/agents/code-reviewer.md` | high |
 | reviewSmall(좁은 재리뷰, 뜻·승인 범위가 그대로인 작은 문서 변경의 첫 리뷰) | `chef:reviewer-small` | `grok/agents/reviewer-small.md` | medium |
 
-여섯 정의는 `model: inherit`로 현재 선택된 native Grok 4.7을 상속한다. 부모의 현재 effort는 바꾸지 않고 역할의 effort만 적용한다.
+여섯 정의는 `model: inherit`로 현재 선택된 Grok 모델을 상속한다. 부모의 현재 effort는 바꾸지 않고 역할의 effort만 적용한다.
 다른 모델을 선택하거나 Claude·Codex CLI를 대신 실행하지 않는다. 실행 환경의 모델 핀·역할 설정이 상속을 바꿀 수 있으므로 실제 자식의 모델도 확인한다.
 
 ## 어댑터 역할 해석

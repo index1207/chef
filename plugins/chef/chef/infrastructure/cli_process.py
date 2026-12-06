@@ -57,6 +57,10 @@ def _group_cleanup_confirmed(details):
         os.killpg(group, 0)
     except ProcessLookupError:
         return True
+    except PermissionError:
+        # Darwin reports EPERM for a group whose members all exited; the scan decides.
+        if sys.platform != "darwin":
+            return False
     except OSError:
         return False
     if sys.platform == "darwin":
@@ -91,6 +95,9 @@ def cleanup_confirmed(details):
 def _running_without_reaping(process):
     if os.name != "nt" and sys.platform == "darwin":
         from chef.infrastructure import cli_containment
+        running = cli_containment.darwin_child_running(process.pid)
+        if running is not None:
+            return running
         info = cli_containment._darwin_process_info(process.pid)
         if info is None:
             raise cli_containment.ContainmentError("cannot observe owned process status")

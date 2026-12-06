@@ -13,5 +13,5 @@ description: "Grok CLI에서 미션 어댑터(adapter.json · adapter.md) 초안
 ## 실행 계약
 
 - 저장소 안 어댑터는 `<프로젝트>/.grok/orchestrator/`다. 개인 레지스트리는 `HAN_ADAPTERS_DIR`이고 Claude `pluginConfigs`의 `adapters_dir` 주입을 받지 않는다.
-- 환경변수가 비었으면 `HAN_REPO/adapters`를 레지스트리로 쓸지 묻고 경로를 정해 달라고 한다. 폴더를 추측해서 만들지 않는다.
+- 개인 레지스트리를 선택했고 환경변수가 비었으면 `HAN_REPO/adapters`를 레지스트리로 쓸지 묻고 경로를 정해 달라고 한다. 폴더를 추측해서 만들지 않는다.
 - 계약은 [공통 어댑터](../../../skills/mission/references/adapter-schema.md)의 Grok 절, 파견은 [Grok 역할](../chef-mission/references/grok-roles.md)이다. 첫 슬롯은 `chef-slots`로 만든다.

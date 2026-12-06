@@ -43,6 +43,7 @@ def test_darwin_observation_1(tmp_path, capsys):
                         monkeypatch.setattr(containment, '_darwin_library', lambda: SimpleNamespace(proc_pidinfo=information))
                         monkeypatch.setattr(containment, 'sys', SimpleNamespace(platform='darwin'))
                         assert containment.process_start(23) == 'darwin:1700000000:123456'
+                        monkeypatch.setattr(containment, '_darwin_kinfo_for_pid', lambda pid: None)
                         expected[0] = 24
                         assert containment.process_start(23) is None
                     if case_id == 'test_darwin_short_read_and_native_load_failure_are_unknown':
@@ -52,6 +53,7 @@ def test_darwin_observation_1(tmp_path, capsys):
                         def unavailable():
                             raise OSError('synthetic unavailable libproc')
 
+                        monkeypatch.setattr(containment, '_darwin_libc', unavailable)
                         monkeypatch.setattr(containment, '_darwin_library', unavailable)
                         assert containment._darwin_process_info(23) is None
                         assert containment.darwin_group_terminated(23) is False
@@ -77,31 +79,24 @@ def test_darwin_observation_2(tmp_path, capsys):
                         expected = values['expected']
                         calls = []
 
-                        def members(group, buffer, size):
-                            calls.append((group, buffer is None))
-                            if buffer is not None:
-                                buffer[0] = 23
-                            return 1
+                        def members(selector, group):
+                            calls.append((selector, group))
+                            return [{"pid": 23, "group": group, "status": status}]
 
-                        monkeypatch.setattr(containment, '_darwin_library', lambda: SimpleNamespace(proc_listpgrppids=members))
-                        monkeypatch.setattr(containment, '_darwin_process_info', lambda pid: {'group': 23, 'status': status})
+                        monkeypatch.setattr(containment, "_darwin_sysctl_processes", members)
                         assert containment.darwin_group_terminated(23) is expected
-                        assert calls == [(23, True), (23, False)]
+                        assert calls == [(containment._DARWIN_KERN_PROC_PGRP, 23)]
                     if case_id == 'test_darwin_unknown_empty_or_truncated_group_results_never_confirm':
-                        monkeypatch.setattr(containment, '_darwin_library', lambda: SimpleNamespace(proc_listpgrppids=lambda *args: 0))
-                        assert containment.darwin_group_terminated(23) is False
-
-                        def full(group, buffer, size):
-                            return 1 if buffer is None else len(buffer)
-
-                        monkeypatch.setattr(containment, '_darwin_library', lambda: SimpleNamespace(proc_listpgrppids=full))
-                        assert containment.darwin_group_terminated(23) is False
-                        monkeypatch.setattr(containment, '_darwin_library', lambda: SimpleNamespace(proc_listpgrppids=lambda *args: 1000000000))
-                        assert containment.darwin_group_terminated(23) is False
+                        assert containment._darwin_kinfo(b"") == []
+                        with pytest.raises(containment.ContainmentError):
+                            containment._darwin_kinfo(b"truncated")
+                        with pytest.raises(containment.ContainmentError):
+                            containment._darwin_kinfo(bytes(containment._KINFO_SIZE))
+                        monkeypatch.setattr(containment, "_darwin_sysctl_processes", lambda *args: [])
+                        monkeypatch.setattr(containment, "os", SimpleNamespace(killpg=lambda *args: None))
+                        assert not containment.darwin_group_terminated(23)
                     if case_id == 'test_darwin_permission_failure_never_becomes_an_empty_group':
                         def denied(*args):
-                            ctypes.set_errno(13)
-                            return 0
-
-                        monkeypatch.setattr(containment, '_darwin_library', lambda: SimpleNamespace(proc_listpgrppids=denied))
-                        assert containment.darwin_group_terminated(23) is False
+                            raise PermissionError()
+                        monkeypatch.setattr(containment, "_darwin_sysctl_processes", denied)
+                        assert not containment.darwin_group_terminated(23)

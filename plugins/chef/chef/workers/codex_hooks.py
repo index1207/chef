@@ -24,7 +24,7 @@ def messages(raw):
             yield value
 
 
-def inventory(executable, cwd, env, overrides):
+def inventory(executable, cwd, env, overrides, *, enable_hooks=True):
     requests = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize",
          "params": {"clientInfo": {"name": "chef-worker", "version": "1"},
@@ -32,7 +32,8 @@ def inventory(executable, cwd, env, overrides):
         {"jsonrpc": "2.0", "method": "initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "hooks/list", "params": {"cwds": [cwd]}},
     ]
-    result = process.run([executable, "--no-daemon", "app-server", "--stdio", "--enable", "hooks",
+    features = ["--enable", "hooks"] if enable_hooks else []
+    result = process.run([executable, "--no-daemon", "app-server", "--stdio", *features,
                           "--disable", "multi_agent", *overrides],
                          "\n".join(json.dumps(row) for row in requests) + "\n", cwd=cwd, env=env, timeout=20,
                          complete=lambda output: any(row.get("id") == 2 for row in messages(output)))

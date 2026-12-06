@@ -7,6 +7,8 @@ An interrupted intent is evidence of uncertainty, never evidence of cleanup.
 
 from contextlib import contextmanager
 import ctypes
+import errno
+import struct
 import json
 import os
 from pathlib import Path
@@ -38,8 +40,6 @@ def _darwin_library():
     library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     library.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
     library.proc_pidinfo.restype = ctypes.c_int
-    library.proc_listpgrppids.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
-    library.proc_listpgrppids.restype = ctypes.c_int
     return library
 
 
@@ -56,52 +56,132 @@ def _darwin_process_info(pid):
         return None
 
 
-def darwin_group_terminated(group):
-    """Query only this process group; unknown native results remain unconfirmed."""
+_DARWIN_SZOMB = 5
+# <sys/wait.h> and <sys/sysctl.h> on Darwin.
+_DARWIN_P_PID, _DARWIN_WNOHANG, _DARWIN_WEXITED, _DARWIN_WNOWAIT = 1, 0x1, 0x4, 0x20
+_DARWIN_CTL_KERN, _DARWIN_KERN_PROC, _DARWIN_KERN_PROC_PID, _DARWIN_KERN_PROC_PGRP = 1, 14, 1, 2
+# struct kinfo_proc (LP64): extern_proc is 296 bytes, eproc follows; sizeof == 648.
+_KINFO_SIZE = 648
+_KINFO_STARTTIME, _KINFO_STAT, _KINFO_PID, _KINFO_PGID = 0, 36, 40, 564
+
+
+class _DarwinSiginfo(ctypes.Structure):
+    # ABI: <sys/signal.h> siginfo_t (104 bytes on LP64 Darwin).
+    _fields_ = [("signo", ctypes.c_int), ("error", ctypes.c_int), ("code", ctypes.c_int),
+                ("pid", ctypes.c_int), ("uid", ctypes.c_uint), ("status", ctypes.c_int),
+                ("address", ctypes.c_void_p), ("value", ctypes.c_void_p), ("band", ctypes.c_long),
+                ("reserved", ctypes.c_ulong * 7)]
+
+
+def _darwin_libc():
+    library = ctypes.CDLL(None, use_errno=True)
+    library.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                               ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    library.sysctl.restype = ctypes.c_int
+    library.waitid.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_void_p, ctypes.c_int]
+    library.waitid.restype = ctypes.c_int
+    return library
+
+
+def darwin_child_running(pid):
+    """Observe a direct child without reaping it (waitid WNOWAIT).
+
+    Returns True while running, False once it exited (still observable),
+    and None when this platform cannot answer; callers must not assume exit then.
+    """
     try:
-        library = _darwin_library()
+        library = _darwin_libc()
+        value = _DarwinSiginfo()
         ctypes.set_errno(0)
-        count = library.proc_listpgrppids(group, None, 0)
-        if count <= 0 or count > 65536 or ctypes.get_errno():
-            return False
-        capacity = count + 16
-        for _ in range(3):
-            values = (ctypes.c_int * capacity)()
-            ctypes.set_errno(0)
-            count = library.proc_listpgrppids(group, values, ctypes.sizeof(values))
-            if count < 0 or ctypes.get_errno():
-                return False
-            if count < capacity:
-                break
-            capacity *= 2
-        else:
-            return False
-        if count == 0:
-            try:
-                os.killpg(group, 0)
-            except ProcessLookupError:
-                return True
-            return False
-        for pid in values[:count]:
-            if pid <= 0:
-                return False
-            info = _darwin_process_info(pid)
-            if info is None:
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    continue
-                return False
-            if info["group"] != group or info["status"] != 5:  # Darwin SZOMB
-                return False
-        return True
+        if library.waitid(_DARWIN_P_PID, pid, ctypes.byref(value),
+                          _DARWIN_WEXITED | _DARWIN_WNOHANG | _DARWIN_WNOWAIT) == 0:
+            if value.pid in (0, pid):
+                return value.pid == 0
+        return None
     except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _darwin_kinfo(records):
+    """Parse kinfo_proc records; every record is validated, never trusted."""
+    if len(records) % _KINFO_SIZE:
+        raise ContainmentError("unexpected native process record size")
+    result = []
+    for offset in range(0, len(records), _KINFO_SIZE):
+        record = records[offset:offset + _KINFO_SIZE]
+        pid = struct.unpack_from("i", record, _KINFO_PID)[0]
+        seconds, microseconds = struct.unpack_from("qi", record, _KINFO_STARTTIME)
+        if pid <= 0 or seconds <= 0 or not 0 <= microseconds < 1_000_000:
+            raise ContainmentError("invalid native process identity")
+        result.append({"pid": pid, "status": record[_KINFO_STAT], "group": struct.unpack_from("i", record, _KINFO_PGID)[0],
+                       "start": f"darwin:{seconds}:{microseconds}"})
+    return result
+
+
+def _darwin_sysctl_processes(selector, argument):
+    """Return [] when the kernel reports no process; raise when it cannot answer."""
+    library = _darwin_libc()
+    mib = (ctypes.c_int * 4)(_DARWIN_CTL_KERN, _DARWIN_KERN_PROC, selector, argument)
+    for _ in range(5):
+        size = ctypes.c_size_t(0)
+        ctypes.set_errno(0)
+        if library.sysctl(mib, 4, None, ctypes.byref(size), None, 0) != 0:
+            raise ContainmentError("cannot size native process list")
+        if size.value == 0:
+            return []
+        if size.value > 64 * 1024 * 1024:
+            raise ContainmentError("native process list is implausibly large")
+        capacity = size.value + 16 * _KINFO_SIZE
+        buffer = ctypes.create_string_buffer(capacity)
+        size = ctypes.c_size_t(capacity)
+        if library.sysctl(mib, 4, buffer, ctypes.byref(size), None, 0) == 0:
+            return _darwin_kinfo(buffer.raw[:size.value])
+        if ctypes.get_errno() != errno.ENOMEM:  # the list grew between calls; retry
+            raise ContainmentError("cannot read native process list")
+    raise ContainmentError("native process list kept changing")
+
+
+def _darwin_kinfo_for_pid(pid):
+    """kinfo_proc view that, unlike proc_pidinfo, still describes zombies."""
+    try:
+        found = [item for item in _darwin_sysctl_processes(_DARWIN_KERN_PROC_PID, pid) if item["pid"] == pid]
+    except (OSError, AttributeError, ValueError, ContainmentError):
+        return None
+    return found[0] if found else None
+
+
+def darwin_group_terminated(group):
+    """Confirm that no live process remains in this process group, signalling nothing.
+
+    Members come from kern.proc.pgrp, which includes zombies and carries each
+    member's group id; a zombie-only group is terminated. killpg(0) may fail with
+    EPERM once every member is a zombie, so it only confirms an empty group.
+    Unknown native results remain unconfirmed.
+    """
+    try:
+        for _ in range(3):
+            members = _darwin_sysctl_processes(_DARWIN_KERN_PROC_PGRP, group)
+            if not members:
+                try:
+                    os.killpg(group, 0)
+                except ProcessLookupError:
+                    return True
+                except OSError:
+                    return False
+                return False
+            if any(item["group"] != group for item in members):
+                continue  # membership changed while listing; ask again
+            return all(item["status"] == _DARWIN_SZOMB for item in members)
+        return False
+    except (OSError, AttributeError, ValueError, ContainmentError):
         return False
 
 
 def process_start(pid):
     if sys.platform == "darwin":
         info = _darwin_process_info(pid)
+        if info is None:
+            info = _darwin_kinfo_for_pid(pid)  # zombies keep their start identity
         return info["start"] if info is not None else None
     try:
         return (Path("/proc") / str(pid) / "stat").read_text().rpartition(")")[2].split()[19]
@@ -293,6 +373,10 @@ def signal_groups(records, group_confirmed=None):
             os.killpg(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            # A zombie-only group reports EPERM on Darwin; anything else is not ours to signal.
+            if group_confirmed is None or not group_confirmed({"platform": "posix", "pgid": pid}):
+                raise ContainmentError("cannot signal an owned group that is not verifiably terminated")
 
 
 def confirmed_records(records, group_confirmed):

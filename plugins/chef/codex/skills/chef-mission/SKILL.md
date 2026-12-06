@@ -15,10 +15,9 @@ description: Codex CLI에서 작업을 단계와 마일스톤으로 나눠 조�
 - 현재 호스트의 native 역할 도구를 바로 호출하거나 `chef dispatch <단위> --role <역할>`을 쓴다. native 도구의 선접수·native-result 후등록, 파견용 요청·결과 JSON 작성, 세션·요청 ID와 도구 목록 조합을 요구하지 않는다. 자동 서비스·계정 선택과 외부 실행·수집은 짧은 dispatch 안에서 처리한다. [공통 파견 계약](../../../skills/mission/references/cross-runtime-workers.md)을 따른다.
 
 - `references/codex-roles.md`를 읽고 사용 가능한 서브에이전트 도구로 역할별 생성·결과 수집·후속 지시를 한다.
-  등록되지 않은 역할 이름을 도구에 넘기지 않는다. Codex가 해당 역할을 제공하지 않으면 후보에서 빠지며 다른 런타임을 임의 지정하지 않는다. research와 심층 review는 부모 설정을 상속한다.
-  implement는 GPT-6.1 Sol / high, implementSmall과 verify는 GPT-6 Luna / high, 작은 리뷰(`chef:reviewer-small`)는 GPT-6.1 Terra / high로 고정하며 세부는 `codex-roles.md`를 따른다.
+  등록되지 않은 역할 이름을 도구에 넘기지 않는다. Codex가 해당 역할을 제공하지 않으면 후보에서 빠지며 다른 런타임을 임의 지정하지 않는다. 역할별 모델·effort와 상속 여부는 `config show --runtime codex` 및 현재 등록 상태로 확인한다.
 - 어댑터 `rolePolicy`(`runtimes.codex.rolePolicy`가 최상위 값을 덮는다)는 이 스킬이 역할을 파견할 때만 적용한다. 없으면 `model: "definition"`, `subagents: true`다.
-  `model: "inherit"`여도 등록된 역할은 정의의 모델이 적용되므로 그 사실을 보고한다. `definition`이면 위 고정을 따른다.
+  `model: "inherit"`여도 등록된 역할은 정의의 모델이 적용되므로 그 사실을 보고한다. `definition`이면 해당 역할의 유효한 정의를 따른다.
   `subagents: false`면 `chef:dev-medium`(과 `roles`가 가리키는 같은 계열 역할)의 브리프에 "하위 에이전트를 띄우지 않는다. 나눠야 하면 단위·파일 경계·계약을 담은 분할안을 부모에게 반환한다"를 넣는다.
   도구로 막는 강제 차단이 아니라 역할 정의가 브리프를 따르게 하는 것이며, 코디네이터가 반환된 분할안으로 새 단위를 파견한다.
 - 어댑터의 OS·`runtimes.codex` 덮어쓰기를 적용한다. 병합 순서는 [공통 어댑터 계약](references/adapter-schema.md#os와-런타임-병합)을 따른다.

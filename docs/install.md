@@ -18,6 +18,15 @@ Python과 어댑터 환경은 다음 명령으로 점검합니다.
 python <repo>/plugins/chef/chef_cli.py guard-check --runtime codex --doctor
 ```
 
+## 첫 파견 준비
+
+설치한 CLI에서 실제로 사용할 프로젝트 폴더를 연다. 아래 명령의 `<plugin-root>`에는 Claude의 `claude plugin list --json`에서 **chef@chef의 installPath**, Grok의 `grok inspect --json`에서 **활성 chef의 path**, Codex에서는 **설치 명령이 출력한 버전별 캐시 경로**를 쓴다. Codex는 `codex plugin list --marketplace chef-codex --json`의 버전과 `$CODEX_HOME/plugins/cache/chef-codex/chef/<버전>`을 대조할 수 있다. 기본 Codex 홈은 `~/.codex`다. `chef`라는 시스템 명령은 설치할 필요가 없다.
+
+1. **처음 조사할 사람을 정한다.** 기본 `chef:researcher`는 파일을 읽고 근거 위치를 반환한다. 호스트에서 `python "<plugin-root>/chef_cli.py" onboard --runtime <런타임>`을 실행한다. 모델·effort·설정 출처와 호스트 점검 결과가 나온다. 첫 설정에서 Codex 역할이 없으면 아래 등록 절차를 따른다. Grok은 패키지 신뢰 후에도 프로젝트 폴더 신뢰가 필요하다.
+2. **첫 어댑터를 만든다.** 프로젝트에서 표의 adapter-init 스킬을 실행한다. 조사 역할이 파일 하나를 읽어 실제 근거를 돌려주는지 확인한다. 프로젝트 로컬 또는 개인 레지스트리를 고르고, 슬롯이 필요할 때만 슬롯 위치를 입력한다. 공개 예제를 복사했다면 `local.example.json`을 `local.json`으로 복사하고 `vars.main`과 `slots.root`를 실제 절대 경로로 바꾼다.
+3. **미션에서 사용할 서비스를 정한다.** 현재 서비스만 쓸 경우 `onboard --runtime <런타임> --dispatch managed --mode native --project .`로 확인한다. 여러 서비스를 쓰면 `--mode auto`로 확인한다. 역할별 고정과 계정은 필요한 경우에만 선택한다. 이 옵션은 이번 점검에 적용된다. 이후 미션에서도 같은 값을 쓸 때는 프로젝트 어댑터의 `workers.mode`, `workers.runtimes`, `workers.roleRouting`에 선택을 저장한다. 관리형 Claude는 2.1.295 이상과 구독 로그인, Codex는 ChatGPT 로그인, Grok은 구독 로그인이 필요하다.
+4. **실제 읽기 작업을 끝낸다.** 미션 스킬에 “샘플 파일의 값을 researcher에게 읽혀 파일명과 함께 돌려줘”라고 요청한다. 호스트 직접 파견은 등록된 역할의 응답을 확인한다. 관리형 파견은 미션을 열고 단위를 등록한 뒤 `dispatch <단위> --role researcher --mode native`를 호출한다. 진행 중이면 같은 명령으로 결과를 수집하고 원본 값과 비교한다. `executionChecked: false`는 이 실사용 단계가 남았다는 뜻이다. 실패하면 선택 서비스·프로필과 원인을 확인하고 수정 후 같은 단위의 상태부터 조회한다.
+
 ## 프로젝트 연결
 
 1. 사용할 런타임에서 README의 어댑터 생성 스킬을 실행하거나,
@@ -26,7 +35,7 @@ python <repo>/plugins/chef/chef_cli.py guard-check --runtime codex --doctor
    [어댑터 계약](../plugins/chef/skills/mission/references/adapter-schema.md)을 참고합니다.
 3. 개인 레지스트리를 쓰면 `adapters/projects.example.json`을 `adapters/projects.json`으로 복사해
    어댑터 이름과 프로젝트·슬롯 roots를 지정합니다. PC별 경로는 어댑터의 `local.json`에 둡니다.
-4. 런타임을 시작할 셸에 `HAN_ADAPTERS_DIR=<repo>/adapters`를 설정합니다.
+4. 개인 레지스트리를 선택했다면 런타임을 시작할 셸에 `HAN_ADAPTERS_DIR=<repo>/adapters`를 설정합니다.
    로컬 프로젝트의 `.claude/orchestrator/adapter.json`·`.codex/orchestrator/adapter.json`·
    `.grok/orchestrator/adapter.json`·`.hermes/orchestrator/adapter.json`을 사용하는 방식도 지원합니다. 발견 순서는 위 계약을 따릅니다.
 
@@ -82,7 +91,13 @@ GUI 없는 실행은 설치된 `tmux`를 선택하면 독립된 detached 세션�
 미션의 역할 파견에는 `plugins/chef/codex/agents/`의 TOML 등록이 필요합니다.
 등록 폴더는 `$CODEX_HOME/agents/`, `CODEX_HOME`이 없으면 `~/.codex/agents/`입니다.
 플러그인 설치는 이 전역 역할 폴더를 자동으로 만들지 않습니다.
-기존 파일을 먼저 비교한 뒤 Chef 역할 파일을 등록하고, 업데이트할 때도 사본을 함께 갱신합니다.
+프로젝트 폴더에서 다음 명령으로 빠진 역할을 등록합니다. 기존 사용자 파일은 보존하며 충돌은 출력합니다.
+
+```text
+python "<plugin-root>/chef_cli.py" config register-native --runtime codex
+```
+
+새 Codex 세션에서 프로젝트 신뢰와 `/hooks`의 Chef 훅을 검토한 뒤 이름으로 `chef:researcher`를 호출합니다. 도구에 `agent_type` 인자가 없으면 해당 세션에서 이름을 지정할 수 없습니다. Codex CLI 0.172.0에서는 `codex --enable multi_agent --disable multi_agent_v2`로 연 새 세션에서 이름 지정과 결과 수집을 확인했습니다. 임시 세션에서 부모 기록이 없으면 `fork_turns="none"`으로 독립 조사 작업을 파견합니다. 모델 설정을 바꿨으면 `config sync-native --runtime codex`로 기존 등록을 갱신하고 재시작합니다.
 다른 사용자 파일이나 플러그인에 없는 옛 역할은 자동으로 지우지 않습니다.
 [Codex 역할 계약](../plugins/chef/codex/skills/chef-mission/references/codex-roles.md)에서 이름과 모델 설정을 확인합니다.
 슬롯별 등록은 어댑터의 `slots.codexAgentConfigs`로 지정할 수도 있습니다.
@@ -99,15 +114,10 @@ HAN_ADAPTERS_DIR = "<repo>/adapters"
 
 ## Claude Code 설정
 
-Claude 플러그인 설정 `adapters_dir`에 개인 어댑터 폴더의 절대 경로를 저장합니다.
-`/plugin` 화면에서 설정하거나 CLI를 사용합니다.
-
-```text
-claude plugin configure chef@chef --json
-```
+개인 레지스트리를 사용하면 최초 설치 시 `adapters_dir`을 지정하거나 대화형 `/plugin` 설정에서 저장합니다. 프로젝트 로컬 어댑터는 이 설정을 생략합니다.
 
 ```bash
-echo '{"adapters_dir": "<repo>/adapters"}' | claude plugin configure chef@chef --values-stdin
+claude plugin install chef@chef --scope user --config "adapters_dir=<개인 레지스트리 절대 경로>"
 ```
 
 SessionStart 훅이 이 경로를 도구 환경의 `HAN_ADAPTERS_DIR`로 전달합니다.
