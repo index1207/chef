@@ -74,6 +74,7 @@ Hermes는 macOS·Linux의 로컬 terminal backend에서 `chef_slot`으로 현재
 ## 문서
 
 - [설치·설정·업데이트](docs/install.md)
+- [첫 설치에서 첫 역할 파견까지 — 확인된 문제와 온보딩 개선안](docs/first-install-audit.md)
 - [개발·검증](docs/development.md)
 - [미션 상태 변경 전 정책 검사](plugins/chef/skills/mission/references/mission-policy.md)
 - [개발 구조와 호환성 계약](docs/architecture.md)
