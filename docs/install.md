@@ -31,11 +31,13 @@ python <repo>/plugins/chef/chef_cli.py guard-check --runtime codex --doctor
 
 1. 사용할 런타임에서 README의 어댑터 생성 스킬을 실행하거나,
    `adapters/example/`을 개인 어댑터 폴더에 복사합니다.
-2. `adapter.json`에 프로젝트 경로·단계·가드·검증 방법을, `adapter.md`에 실행 절차를 설정합니다.
+2. 호스트가 프로젝트 안의 `.claude/`·`.codex/`·`.grok/` 쓰기 승인을 요구하면 변경할 파일을 확인하고 승인합니다. 무인 세션에서 해당 승인을 받을 수 없으면 초안을 보관한 뒤 개인 레지스트리에 저장하고 `projects.json`으로 프로젝트를 연결할 수 있습니다. 설치본이 갱신된 동안 초안을 열어 두었다면 새 세션에서 현재 번들 경로를 다시 확인합니다.
+3. `adapter.json`에 프로젝트 경로·단계·가드·검증 방법을, `adapter.md`에 실행 절차를 설정합니다.
+   일반 Python 프로젝트에서 공개 예제는 `verify.backend: "cli"`와 `python-pass` 등급을 사용합니다. 프로젝트의 실제 테스트 명령을 `adapter.md`에 적습니다.
    [어댑터 계약](../plugins/chef/skills/mission/references/adapter-schema.md)을 참고합니다.
-3. 개인 레지스트리를 쓰면 `adapters/projects.example.json`을 `adapters/projects.json`으로 복사해
+4. 개인 레지스트리를 쓰면 `adapters/projects.example.json`을 `adapters/projects.json`으로 복사해
    어댑터 이름과 프로젝트·슬롯 roots를 지정합니다. PC별 경로는 어댑터의 `local.json`에 둡니다.
-4. 개인 레지스트리를 선택했다면 런타임을 시작할 셸에 `HAN_ADAPTERS_DIR=<repo>/adapters`를 설정합니다.
+5. 개인 레지스트리를 선택했다면 런타임을 시작할 셸에 `HAN_ADAPTERS_DIR=<repo>/adapters`를 설정합니다.
    로컬 프로젝트의 `.claude/orchestrator/adapter.json`·`.codex/orchestrator/adapter.json`·
    `.grok/orchestrator/adapter.json`·`.hermes/orchestrator/adapter.json`을 사용하는 방식도 지원합니다. 발견 순서는 위 계약을 따릅니다.
 
