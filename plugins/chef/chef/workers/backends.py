@@ -649,7 +649,10 @@ def run(runtime, role, prompt, *, cwd, owner, settings=None, timeout=600, contex
                        and all(event.get("type") in ("error", "turn.failed") for event in events(completed.stdout)))
             if prework:
                 raise RateLimited(runtime, {**result, "runtime": runtime}) from error
-            raise ValueError("worker task hooks did not acknowledge SessionStart") from error
+            message = "worker task hooks did not acknowledge SessionStart"
+            if runtime in ("codex", "grok"):
+                message += f"; review /hooks in this project using the selected {runtime} account"
+            raise ValueError(message) from error
         if result.get("session_id") and result["session_id"] != worker_session:
             raise ValueError("worker output differs from the observed native session")
         result["session_id"] = worker_session

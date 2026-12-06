@@ -11,6 +11,7 @@ import tomllib
 from chef.cli import doctor
 from chef.guards import mission, subagents
 from chef.infrastructure import configuration, native_inventory
+from chef.infrastructure.fingerprints import execution_digest
 from chef.infrastructure.errors import UsageError
 from chef.locations import PLUGIN_ROOT
 from chef.slots.configuration import Config as SlotConfig
@@ -24,8 +25,8 @@ def installed(rows, key, value):
     return selected[0]
 
 
-def read_host_json(executable, args, cwd):
-    result = native_inventory.run([executable, *args], cwd=cwd)
+def read_host_json(executable, args, cwd, env):
+    result = native_inventory.run([executable, *args], cwd=cwd, env=env)
     if result.returncode:
         raise ValueError(f"{Path(executable).name} {' '.join(args)} failed")
     return json.loads(result.stdout)
@@ -51,25 +52,31 @@ def codex_role_available(cwd, directory, role):
     return False
 
 
-def host_checks(runtime, cwd, role, native_tool):
-    executable = shutil.which(runtime)
+def host_checks(runtime, cwd, role, native_tool, *, env=None, local=True, overrides=()):
+    env = dict(os.environ) if env is None else env
+    executable = shutil.which(runtime, path=env.get("PATH"))
     if not executable:
         raise ValueError(f"Install {runtime} and add it to PATH")
     if runtime == "codex":
-        inventory = read_host_json(executable, ["plugin", "list", "--marketplace", "chef-codex", "--json"], cwd)
+        inventory = read_host_json(executable, ["plugin", "list", "--marketplace", "chef-codex", "--json"], cwd, env)
     else:
-        inventory = native_inventory.native_json(runtime, cwd)
+        inventory = native_inventory.native_json(runtime, cwd, env=env)
     if runtime == "grok":
         package = installed(inventory["plugins"], "name", "chef")
-        listed = read_host_json(executable, ["plugin", "list", "--json"], cwd)
+        listed = read_host_json(executable, ["plugin", "list", "--json"], cwd, env)
         cached = installed([row for row in listed if row.get("marketplace") == "chef"],
                            "name", "chef")
         if (not package.get("enabled") or not package.get("trusted") or
                 Path(package["path"]).resolve() != Path(cached["path"]).resolve()):
             raise ValueError("Compare grok inspect and grok plugin list; follow the Grok marketplace migration in docs/install.md")
-        if not inventory.get("projectTrusted") or not any(doctor.grok_han_hook(row) for row in inventory["hooks"]):
+        root = Path(package["path"]).resolve()
+        if not inventory.get("projectTrusted") or not any(
+                doctor.grok_han_hook(row) and Path(row.get("target", "")).resolve() == root / "hooks/hooks.json"
+                for row in inventory["hooks"]):
             raise ValueError("Review folder trust in this project's Grok /hooks before starting a mission")
-        if native_tool and not any(row.get("name") == role for row in inventory["agents"]):
+        if native_tool and not any(row.get("name") == role and
+                                   (not role.startswith("chef:") or Path(row["source"].get("path", "")).resolve().is_relative_to(root))
+                                   for row in inventory["agents"]):
             raise ValueError(f"Grok has not loaded {role} in this project")
         location = package["path"]
     elif runtime == "claude":
@@ -78,7 +85,7 @@ def host_checks(runtime, cwd, role, native_tool):
             raise ValueError("Enable chef@chef in Claude /plugin")
         location = package["installPath"]
         if native_tool:
-            details = native_inventory.run([executable, "plugin", "details", "chef@chef"], cwd=cwd)
+            details = native_inventory.run([executable, "plugin", "details", "chef@chef"], cwd=cwd, env=env)
             if details.returncode or not any(role.removeprefix("chef:") in line.partition(")")[2].strip().split(", ")
                                              for line in details.stdout.splitlines() if line.strip().startswith("Agents (")):
                 raise ValueError(f"Check {role} in Claude /agents and reload the selected plugin")
@@ -86,11 +93,11 @@ def host_checks(runtime, cwd, role, native_tool):
         package = installed(inventory["installed"], "pluginId", "chef@chef-codex")
         if not package.get("enabled"):
             raise ValueError("Enable chef@chef-codex and restart Codex")
-        directory = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        directory = Path(env.get("CODEX_HOME") or Path(env.get("HOME") or Path.home()) / ".codex")
         location = directory / "plugins/cache/chef-codex/chef" / package["version"]
         if native_tool and not codex_role_available(cwd, directory, role):
             raise ValueError(f"Register {role} with config register-native --runtime codex, then restart Codex")
-        rows = codex_hooks.inventory(executable, cwd, dict(os.environ), [], enable_hooks=False)
+        rows = codex_hooks.inventory(executable, cwd, env, overrides, enable_hooks=not local)
         manifest = Path(location) / "codex/hooks.json"
         groups = json.loads(manifest.read_bytes())["hooks"]
         for event, entries in groups.items():
@@ -106,9 +113,27 @@ def host_checks(runtime, cwd, role, native_tool):
                                and codex_hooks.comparable(row.get("command", "")) in commands
                                and row.get("enabled") and row.get("trustStatus") == "trusted" for row in rows):
                         raise ValueError("Review the installed Chef hooks in this project's Codex /hooks and rerun onboarding")
-    if Path(location).resolve() != PLUGIN_ROOT.resolve():
+    if local and Path(location).resolve() != PLUGIN_ROOT.resolve():
         raise ValueError(f"Run the selected bundle's chef_cli.py from {location}")
+    if not local and execution_digest(Path(location) / "chef") != execution_digest(PLUGIN_ROOT / "chef"):
+        raise ValueError(f"Update the {runtime} Chef installation to match the coordinator")
     return str(location)
+
+
+def check_worker_hooks(candidates, cwd, role, workers):
+    for candidate in candidates:
+        runtime = candidate["runtime"]
+        if not candidate["available"] or runtime not in ("codex", "grok"):
+            continue
+        settings = dict(workers)
+        if candidate.get("binding"):
+            settings["activeProfile"] = candidate["binding"]
+        try:
+            env = backends.environment(runtime, cwd, settings)
+            overrides = backends.extra_arguments({"workers": settings}) if runtime == "codex" else []
+            host_checks(runtime, cwd, role, False, env=env, local=False, overrides=overrides)
+        except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            candidate.update(available=False, error=str(error))
 
 
 def inspect(args):
@@ -174,9 +199,10 @@ def inspect(args):
             workers["resolvedProfiles"] = {key: route["profiles"][key] for key in route["allowedProfiles"]}
         candidates = backends.candidates({**adapter, "workers": workers}, cwd, args.role,
                                          allowed_runtimes=route["allowedRuntimes"])
+        check_worker_hooks(candidates, cwd, role, workers)
         report["candidates"] = [{key: c[key] for key in ("runtime", "profile", "available", "error") if key in c}
                                 for c in candidates]
-        check("worker", any(c["available"] for c in candidates), "Selected role's CLI authentication and definition")
+        check("worker", any(c["available"] for c in candidates), "Selected role, subscription login and required worker hooks")
     report["ok"] = all(row["ok"] for row in report["checks"])
     return report
 

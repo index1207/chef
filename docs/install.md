@@ -23,8 +23,8 @@ python <repo>/plugins/chef/chef_cli.py guard-check --runtime codex --doctor
 설치한 CLI에서 실제로 사용할 프로젝트 폴더를 연다. 아래 명령의 `<plugin-root>`에는 Claude의 `claude plugin list --json`에서 **chef@chef의 installPath**, Grok의 `grok inspect --json`에서 **활성 chef의 path**, Codex에서는 **설치 명령이 출력한 버전별 캐시 경로**를 쓴다. Codex는 `codex plugin list --marketplace chef-codex --json`의 버전과 `$CODEX_HOME/plugins/cache/chef-codex/chef/<버전>`을 대조할 수 있다. 기본 Codex 홈은 `~/.codex`다. `chef`라는 시스템 명령은 설치할 필요가 없다.
 
 1. **처음 조사할 사람을 정한다.** 기본 `chef:researcher`는 파일을 읽고 근거 위치를 반환한다. 호스트에서 `python "<plugin-root>/chef_cli.py" onboard --runtime <런타임>`을 실행한다. 모델·effort·설정 출처와 호스트 점검 결과가 나온다. 첫 설정에서 Codex 역할이 없으면 아래 등록 절차를 따른다. Grok은 패키지 신뢰 후에도 프로젝트 폴더 신뢰가 필요하다.
-2. **첫 어댑터를 만든다.** 프로젝트에서 표의 adapter-init 스킬을 실행한다. 조사 역할이 파일 하나를 읽어 실제 근거를 돌려주는지 확인한다. 프로젝트 로컬 또는 개인 레지스트리를 고르고, 슬롯이 필요할 때만 슬롯 위치를 입력한다. 공개 예제를 복사했다면 `local.example.json`을 `local.json`으로 복사하고 `vars.main`과 `slots.root`를 실제 절대 경로로 바꾼다.
-3. **미션에서 사용할 서비스를 정한다.** 현재 서비스만 쓸 경우 `onboard --runtime <런타임> --dispatch managed --mode native --project .`로 확인한다. 여러 서비스를 쓰면 `--mode auto`로 확인한다. 역할별 고정과 계정은 필요한 경우에만 선택한다. 이 옵션은 이번 점검에 적용된다. 이후 미션에서도 같은 값을 쓸 때는 프로젝트 어댑터의 `workers.mode`, `workers.runtimes`, `workers.roleRouting`에 선택을 저장한다. 관리형 Claude는 2.1.295 이상과 구독 로그인, Codex는 ChatGPT 로그인, Grok은 구독 로그인이 필요하다.
+2. **첫 어댑터를 만든다.** 프로젝트에서 [런타임별 adapter-init 스킬](../README.md#시작하기)을 실행한다. 조사 역할이 파일 하나를 읽어 실제 근거를 돌려주는지 확인한다. 프로젝트 로컬 또는 개인 레지스트리를 고르고, 슬롯이 필요할 때만 슬롯 위치를 입력한다. 공개 예제를 복사했다면 `local.example.json`을 `local.json`으로 복사하고 `vars.main`과 `slots.root`를 실제 절대 경로로 바꾼다.
+3. **미션에서 사용할 서비스를 정한다.** 현재 서비스만 쓸 경우 `onboard --runtime <런타임> --dispatch managed --mode native --project .`로 확인한다. 여러 서비스를 쓰면 `--mode auto`로 확인한다. 역할별 고정과 계정은 필요한 경우에만 선택한다. 이 옵션은 이번 점검에 적용된다. 이후 미션에서도 같은 값을 쓸 때는 프로젝트 어댑터의 `workers.mode`, `workers.runtimes`, `workers.roleRouting`에 선택을 저장한다. 다른 서비스로 파견할 때는 해당 워커의 계정과 같은 프로젝트에서 훅 신뢰를 확인한다. 관리형 Claude는 2.1.295 이상과 구독 로그인, Codex는 ChatGPT 로그인, Grok은 구독 로그인이 필요하다.
 4. **실제 읽기 작업을 끝낸다.** 미션 스킬에 “샘플 파일의 값을 researcher에게 읽혀 파일명과 함께 돌려줘”라고 요청한다. 호스트 직접 파견은 등록된 역할의 응답을 확인한다. 관리형 파견은 미션을 열고 단위를 등록한 뒤 `dispatch <단위> --role researcher --mode native`를 호출한다. 진행 중이면 같은 명령으로 결과를 수집하고 원본 값과 비교한다. `executionChecked: false`는 이 실사용 단계가 남았다는 뜻이다. 실패하면 선택 서비스·프로필과 원인을 확인하고 수정 후 같은 단위의 상태부터 조회한다.
 
 ## 프로젝트 연결
@@ -63,7 +63,7 @@ Windows의 `.bat`, `cmd`, `robocopy` 명령을 macOS·Linux에서 자동 변환�
 
 macOS·Linux에서 Claude Code·Codex CLI·Grok CLI를 직접 시작하면 Chef 훅이 PATH의 `python3`, `python` 순으로 Python 3.11 이상을 찾습니다. Windows의 훅은 PATH의 `python`을 사용합니다.
 
-도구 명령에도 두 Python 이름을 모두 제공하려면 `python3 <repo>/plugins/chef/runtime.py codex`로 시작할 수 있습니다. 마지막 인자는 `claude`, `grok`, `hermes`도 가능합니다. macOS·Linux에서 이 진입점은 현재 Python을 가리키는 `python3`과 `python`을 자식 PATH에 추가합니다. 슬롯 런처와 Hermes 역할 워커도 이 환경을 자동으로 전달합니다.
+호스트 터미널과 에이전트의 셸에서 `python3 --version`이 다르면 에이전트 셸에서 확인한 Python 3.11 이상의 절대 경로로 `chef_cli.py`를 실행한다. 도구 명령에도 두 Python 이름을 모두 제공하려면 `python3 <repo>/plugins/chef/runtime.py codex`로 시작할 수 있습니다. 마지막 인자는 `claude`, `grok`, `hermes`도 가능합니다. macOS·Linux에서 이 진입점은 현재 Python을 가리키는 `python3`과 `python`을 자식 PATH에 추가합니다. 슬롯 런처와 Hermes 역할 워커도 이 환경을 자동으로 전달합니다.
 
 ### 슬롯 터미널과 에디터
 

@@ -29,3 +29,13 @@ def test_first_project_and_dispatch_checks(tmp_path, monkeypatch):
     result = onboard.inspect(args)
     assert attempts == [("researcher", ["claude"])] and not result["ok"]
     assert result["candidates"][0]["error"] == "login required" and not result["executionChecked"]
+
+    observed = []
+    def host(runtime, cwd, role, native_tool, *, env, local, overrides):
+        observed.append((runtime, native_tool, local))
+        raise ValueError("Review the worker hooks")
+    monkeypatch.setattr(onboard, "host_checks", host)
+    candidates = [{"runtime": name, "available": True} for name in ("codex", "grok", "claude")]
+    onboard.check_worker_hooks(candidates, str(tmp_path), "chef:researcher", {})
+    assert observed == [("codex", False, False), ("grok", False, False)]
+    assert [row["available"] for row in candidates] == [False, False, True]
