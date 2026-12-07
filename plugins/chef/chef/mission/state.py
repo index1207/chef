@@ -126,7 +126,7 @@ from chef.mission import review_worker
 from chef.questions import records as question_records
 from chef.runtimes.grok import transcript as grok_transcript
 from chef.verification import execution
-from chef.verification import plan as plan_policy
+from chef.verification import plan_policy
 from chef.verification import references as reference_bundle
 from chef.verification import runner as verification
 
@@ -574,7 +574,8 @@ def verification_grades(ctx):
 
 def cmd_plan_template(ctx, args):
     row = verification_row(ctx, args.id)
-    plan = managed_plans.template(ctx.project, row, verification_grades(ctx), args.grade)
+    plan = managed_plans.template(ctx.project, row, verification_grades(ctx), args.grade,
+                                  settings=ctx.adapter.get("verify"))
     print(f"등록 전 명령·환경·필요한 결과 판정을 채울 것. 단위 검증 기준: {row['verify']}", file=sys.stderr)
     return [json.dumps(plan, ensure_ascii=False, indent=2)]
 
@@ -584,20 +585,26 @@ def cmd_plan_show(ctx, args):
 
 
 def cmd_plan_presets(ctx, _args):
-    presets = managed_plans.presets(ctx.adapter.get("verify") or {})
-    return [json.dumps({"presets": [{"name": name, "grade": plan.get("grade")}
-                                    for name, plan in sorted(presets.items())]}, ensure_ascii=False)]
+    settings = ctx.adapter.get("verify") or {}
+    presets = plan_policy.named_presets(settings)
+    result = {"presets": [{"name": name, "grade": plan.get("grade")} for name, plan in sorted(presets.items())]}
+    required = plan_policy.required_preset(settings)
+    if required is not None:
+        result["requiredPreset"] = required[0]
+    return [json.dumps(result, ensure_ascii=False)]
 
 
 def cmd_plan_save(ctx, args):
     row = verification_row(ctx, args.id)
+    settings = ctx.adapter.get("verify") or {}
     try:
         if args.preset is not None:
-            plan = managed_plans.from_preset(ctx.project, row, ctx.adapter.get("verify") or {}, args.preset)
+            plan = managed_plans.from_preset(ctx.project, row, settings, args.preset)
         else:
             plan = stdin_object() if args.input == "-" else verification.read_json(args.input)
         with execution.unit_execution_lock(ctx.folder, args.id):
-            result = managed_plans.save(ctx.project, ctx.folder, row, plan, verification_grades(ctx), args.expect_sha256)
+            result = managed_plans.save(ctx.project, ctx.folder, row, plan, verification_grades(ctx), args.expect_sha256,
+                                        settings=settings)
     except ValueError as error:
         raise StateError(str(error)) from error
     return [json.dumps(result, ensure_ascii=False)]

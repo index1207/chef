@@ -9,6 +9,7 @@ from chef.mission.storage import write_text
 from chef.verification import references
 from chef.verification.contracts import VerificationError, read_json
 from chef.verification.plan import validate_plan
+from chef.verification.plan_policy import named_presets, required_preset, require_preset
 
 
 def paths(folder, unit, sha=""):
@@ -45,38 +46,39 @@ def path_for(folder, row, value=None):
     return str(path)
 
 
-def template(project, row, grades, grade):
+def template(project, row, grades, grade, *, settings=None):
     if grade and grade not in grades:
         raise VerificationError("plan.grade 가 어댑터 verify.grades 에 없음", "plan_invalid")
+    required = required_preset(settings)
+    if required is not None:
+        name, preset = required
+        if preset.get("grade") not in grades or (grade and preset["grade"] != grade):
+            raise VerificationError(f"use the grade from required preset {name!r}", "required_preset")
+        return from_preset(project, row, settings, name)
     return {"grade": grade or (grades[0] if len(grades) == 1 else ""),
             "inputs": unit_scope.files(project, row["files"]),
             "commands": [], "environment": {}, "results": []}
 
 
-def presets(settings):
-    value = settings.get("planPresets", {})
-    if not isinstance(value, dict) or any(
-        not isinstance(name, str) or not name.strip() or not isinstance(plan, dict)
-        for name, plan in value.items()
-    ):
-        raise VerificationError("verify.planPresets must name JSON plans", "plan_invalid")
-    return value
-
-
 def from_preset(project, row, settings, name):
-    known = presets(settings)
+    known = named_presets(settings)
     if name not in known:
         raise VerificationError("unknown verification preset: use chef plan presets", "plan_invalid")
     plan = dict(known[name])
     if "inputs" not in plan:
         plan["inputs"] = unit_scope.files(project, row["files"])
+    elif settings.get("requiredPreset") == name and isinstance(plan["inputs"], list):
+        plan["inputs"] = plan["inputs"] + [
+            path for path in unit_scope.files(project, row["files"]) if path not in plan["inputs"]
+        ]
     return plan
 
 
-def save(project, folder, row, plan, grades, expected):
+def save(project, folder, row, plan, grades, expected, *, settings=None):
     if {"unitBrief", "unitContract"} & plan.keys():
         raise VerificationError("unitBrief·unitContract 는 Chef가 저장된 단위에서 가져옴", "plan_invalid")
     validate_plan(project, plan, grades)
+    require_preset(project, plan, settings)
     if "referenceBundle" in plan:
         references.require_current(project, plan["referenceBundle"])
     encoded = json.dumps(plan, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"

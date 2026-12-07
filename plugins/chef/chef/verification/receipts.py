@@ -26,7 +26,9 @@ from chef.verification.plan import (
     runtime_key,
     snapshot,
     step_inputs,
+    validate_plan,
 )
+from chef.verification.plan_policy import require_preset
 
 
 def output_snapshot(project, outputs):
@@ -108,10 +110,15 @@ def validate_receipt(project, folder, unit, receipt, plan=None, settings=None):
         raise VerificationError("검증 계획·환경이 바뀜")
     if settings is None:
         settings = receipt.get("verificationPolicy", {})
-    if receipt.get("verificationPolicy", {}) != policy_settings(project, recorded_plan, settings):
-        raise VerificationError("검증 준비·자원 정책이 바뀜")
+    policy = policy_settings(project, recorded_plan, settings)
+    if receipt.get("verificationPolicy", {}) != policy:
+        raise VerificationError("검증 정책이 바뀜: 현재 계획으로 verify 를 다시 실행할 것")
     if "grades" in settings and recorded_plan["grade"] not in settings["grades"]:
         raise VerificationError("검증 등급이 현재 어댑터와 다름")
+    required = policy.get("requiredPreset")
+    if required:
+        validate_plan(project, recorded_plan, [recorded_plan["grade"]])
+        require_preset(project, recorded_plan, settings)
     if receipt.get("runner") != runtime_key(project, recorded_plan, settings):
         raise VerificationError("검증 실행기 런타임이 바뀜")
     if receipt.get("snapshot") != snapshot(project, recorded_plan.get("inputs")):
@@ -121,10 +128,11 @@ def validate_receipt(project, folder, unit, receipt, plan=None, settings=None):
     log = Path(receipt.get("log", ""))
     if not log.is_file() or file_hash(log) != receipt.get("logHash"):
         raise VerificationError("검증 로그가 없거나 바뀜")
-    if "steps" in receipt:
-        steps = receipt["steps"]
+    if required or "steps" in receipt:
+        steps = receipt.get("steps")
         if not isinstance(steps, list) or len(steps) != len(recorded_plan["commands"]):
             raise VerificationError("검증 단계 기록이 누락됨")
+        required_count = len(policy["planPresets"][required]["commands"]) if required else 0
         for index, step in enumerate(steps):
             if (
                 not isinstance(step, dict)
@@ -132,6 +140,8 @@ def validate_receipt(project, folder, unit, receipt, plan=None, settings=None):
                 or step.get("status") not in ("passed", "reused")
             ):
                 raise VerificationError("통과·재사용되지 않은 검증 단계가 있음")
+            if index < required_count and (type(step.get("exitCode")) is not int or step["exitCode"] != 0):
+                raise VerificationError("필수 검사의 종료 코드 0 증거가 필요함")
             validate_step_evidence(project, folder, unit, receipt, step)
 
 

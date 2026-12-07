@@ -22,6 +22,8 @@ from chef.verification.plan_policy import (
     coordinator_eligibility,
     coordinator_tool_identity,
     plan_warnings,
+    required_preset,
+    require_preset,
     require_coordinator_eligible,
 )
 
@@ -473,6 +475,10 @@ def policy_settings(project, plan, settings=None):
         }
     if "coordinatorChecks" in settings:
         policy["coordinatorChecks"] = copy.deepcopy(settings["coordinatorChecks"])
+    required = required_preset(settings)
+    if required is not None:
+        name, preset = required
+        policy.update(requiredPreset=name, planPresets={name: copy.deepcopy(preset)})
     return policy
 
 
@@ -534,6 +540,7 @@ def preflight(project, plan, guard, settings=None, require_matches=False):
         if not isinstance(grades, list) or not all(isinstance(grade, str) and grade for grade in grades):
             raise VerificationError("verify.grades 는 등급 문자열 배열이어야 함", "plan_invalid")
         validate_plan(project, plan, grades, require_matches)
+        require_preset(project, plan, settings)
         result["warnings"] = plan_warnings(project, plan)
         reference_identity(project, plan)
         configured = verification_settings(project, plan, settings)

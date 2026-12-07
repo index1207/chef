@@ -90,6 +90,10 @@ CLI가 현재 계획의 effective `inputs` snapshot을 계산해 `--snapshot`과
 
 ## 계획
 
+`verify.requiredPreset`을 지정한 프로젝트는 `chef plan presets`에서 필수 이름을 확인한다. `plan save`, `preflight`, `verify`는 필수 프리셋의 입력·명령·결과 조건을 검사한다. 등록된 계획과 `--plan`에 같은 조건을 적용한다. `review`와 `complete`는 현재 어댑터의 정책과 필수 단계의 종료 코드 `0` 증거를 확인한다. 필수 프리셋을 추가·변경·삭제하면 기존 receipt를 폐기하고 현재 정책으로 다시 검증한다.
+
+프로젝트가 정책을 강제하려면 작업자가 수정할 수 없는 개인 어댑터나 보호된 CI 설정에서 필수 프리셋을 제공한다. 검사가 읽는 소스·테스트·도구와 설정을 검증 입력에 지정한다.
+
 기존 계획이나 receipt를 빠르게 확인할 때는 공유 CLI의 `inspect`를 쓴다.
 
 ```text

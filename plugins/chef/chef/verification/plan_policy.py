@@ -1,4 +1,4 @@
-"""Advisory plan diagnostics and opt-in coordinator execution policy.
+"""Required preset, plan diagnostics and opt-in coordinator execution policy.
 
 An adapter allowlist is an operator's trust declaration, not a proof that a
 program is read-only. Tool pins detect changes to the executable, detected
@@ -12,6 +12,57 @@ import re
 from pathlib import Path
 
 from chef.verification.contracts import VerificationError, file_hash
+
+
+def named_presets(settings):
+    value = settings.get("planPresets", {})
+    if not isinstance(value, dict) or any(
+        not isinstance(name, str) or not name.strip() or not isinstance(plan, dict)
+        for name, plan in value.items()
+    ):
+        raise VerificationError("verify.planPresets must name JSON plans", "plan_invalid")
+    return value
+
+
+def required_preset(settings):
+    if settings is None:
+        return None
+    if not isinstance(settings, dict):
+        raise VerificationError("verify settings must be an object", "plan_invalid")
+    if "requiredPreset" not in settings:
+        return None
+    name = settings["requiredPreset"]
+    if not isinstance(name, str) or name not in named_presets(settings):
+        raise VerificationError("verify.requiredPreset must name a verify.planPresets entry", "plan_invalid")
+    return name, settings["planPresets"][name]
+
+
+def require_preset(project, plan, settings):
+    required = required_preset(settings)
+    if required is None:
+        return
+    from chef.verification.plan import project_path, validate_plan
+
+    name, preset = required
+    if {"unitBrief", "unitContract"} & preset.keys():
+        raise VerificationError(f"required preset {name!r} cannot declare unitBrief or unitContract", "plan_invalid")
+    if preset.get("grade") != plan.get("grade"):
+        raise VerificationError(f"verification plan must use the grade from required preset {name!r}",
+                                "required_preset")
+    validate_plan(project, preset, [plan.get("grade")])
+    roots = [project_path(project, entry) for entry in plan["inputs"]]
+    required_inputs = [project_path(project, entry) for entry in preset["inputs"]]
+    if not all(any(path.is_relative_to(root) for root in roots) for path in required_inputs):
+        raise VerificationError(f"verification plan is missing inputs from required preset {name!r}", "required_preset")
+    for field in ("commands", "results"):
+        expected = preset.get(field, [])
+        if plan.get(field, [])[:len(expected)] != expected:
+            raise VerificationError(f"verification plan must start with {field} from required preset {name!r}",
+                                    "required_preset")
+    for field in sorted(preset.keys() - {"inputs", "commands", "results"}):
+        if field not in plan or plan[field] != preset[field]:
+            raise VerificationError(f"verification plan must preserve {field} from required preset {name!r}",
+                                    "required_preset")
 
 
 def diagnostic(code, message, field=None, command_index=None):

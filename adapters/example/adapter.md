@@ -23,6 +23,8 @@ python <plugin-root>/chef_cli.py verify M1 --runtime codex
 
 `verify`가 알려 주는 로그에서 CLI 출력을, 검증 결과 JSON의 `steps[].exitCode`에서 새로 실행한 단계의 종료 코드를 확인한다. 프리셋은 `src/arithmetic.py`와 `tools/project.py`를 검증 입력으로 기록한다.
 
+개인 어댑터의 `verify.requiredPreset`에 `comet-cli`를 지정하면 모든 검증 계획에 이 프리셋이 필요하다. Comet의 경우 등급은 `python-pass`다. 검사를 프로젝트 정책에 올리기 전에는 격리한 예제 복사본에서 같은 계획으로 정상 소스와 `double(7)`이 `14`가 아닌 소스를 검증한다. 두 실행 기록과 예상 오류 메시지는 [Distill의 프로젝트 검사 후보 절차](../../plugins/chef/shared/skills/distill.md#프로젝트-검사-후보-검증)에 연결할 수 있다.
+
 ## 런타임과 OS 설정
 
 `adapter.json`의 `runtimes.claude.slots.beforeRun`만 Claude 자동 메모리 디렉터리를 연결한다. Codex·Grok·Hermes에는 이 단계가 상속되지 않는다. Windows는 native junction, macOS·Linux는 directory symlink를 만든다. 올바른 기존 링크는 유지하고, 다른 대상·일반 파일·일반 폴더는 교체하지 않는다.

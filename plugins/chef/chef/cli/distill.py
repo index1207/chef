@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 
 from chef.locations import PLUGIN_ROOT
 from chef.runtimes.grok import transcript as grok_transcript
+from chef.verification import check_proof
+from chef.verification.contracts import VerificationError, digest
 
 OK = 0
 FAILED = 1
@@ -18,7 +20,7 @@ VERDICT_APPLIED = "반영"
 VERDICT_REJECTED = "기각"
 VERDICT_SEEN = "확인"
 VERDICTS = (VERDICT_APPLIED, VERDICT_REJECTED, VERDICT_SEEN)
-DESTS = ("guide", "memory", "rules", "plugin")
+DESTS = ("guide", "memory", "rules", "plugin", "project")
 NONE_CELL = "-"
 TRANSCRIPT_ENV = "HAN_TRANSCRIPT"
 LOG_ENV = "HAN_DISTILL_LOG"
@@ -257,6 +259,16 @@ def cmd_record(args):
         raise DistillError(f"{args.verdict} 은 --summary 필수")
     if args.verdict == VERDICT_APPLIED and not args.dest:
         raise DistillError(f"{VERDICT_APPLIED} 은 --dest 필수 ({', '.join(DESTS)})")
+    fields = proof_values(args)
+    if args.verdict == VERDICT_APPLIED and args.dest == "project":
+        if any(value is None for value in fields) or not args.expect_proof_sha256:
+            raise DistillError("project 반영 기록에는 check-proof 근거와 --expect-proof-sha256 이 필요함")
+        proof_sha = digest(check_proof.assess(*fields))
+        if args.expect_proof_sha256 != proof_sha:
+            raise DistillError("check-proof 근거가 승인 때와 다름")
+        summary += f" [check-proof:{proof_sha}]"
+    elif args.expect_proof_sha256 is not None or any(value is not None for value in fields):
+        raise DistillError("검증 근거 옵션은 project 반영 기록에만 사용함")
     session = clean(args.session)
     until = clean(args.until)
     if not session or not until:
@@ -273,6 +285,24 @@ def cmd_record(args):
     return [f"기록 {session} until={until} {args.verdict}"]
 
 
+def proof_values(args):
+    return args.normal, args.violation, args.check, args.fixture, args.violation_exit, args.diagnostic
+
+
+def cmd_check_proof(args):
+    proof = check_proof.assess(*proof_values(args))
+    return [json.dumps({**proof, "proofSha256": digest(proof)}, ensure_ascii=False)]
+
+
+def add_proof_options(parser, *, required):
+    parser.add_argument("--normal", required=required, help="normal verification receipt")
+    parser.add_argument("--violation", required=required, help="violation verification receipt")
+    parser.add_argument("--check", required=required, help="verification command id")
+    parser.add_argument("--fixture", required=required, help="changed input path relative to the project")
+    parser.add_argument("--violation-exit", type=int, required=required)
+    parser.add_argument("--diagnostic", required=required, help="one exact line from the violation log")
+
+
 def build_parser(runtime="claude"):
     parser = OneLineParser(prog="distill.py", description="대화 기록에서 사용자 메시지 추출, 처리 지점 기록")
     parser.add_argument("--runtime", choices=("claude", "codex", "grok", "hermes"), default=runtime)
@@ -285,6 +315,11 @@ def build_parser(runtime="claude"):
     extract.add_argument("--out", required=True)
     extract.add_argument("--all", action="store_true")
 
+    proof = sub.add_parser("check-proof", help="compare normal and violation verification receipts")
+    proof.add_argument("--runtime", choices=("claude", "codex", "grok", "hermes"), default=argparse.SUPPRESS)
+    proof.set_defaults(handler=cmd_check_proof)
+    add_proof_options(proof, required=True)
+
     record = sub.add_parser("record")
     record.add_argument("--runtime", choices=("claude", "codex", "grok", "hermes"), default=argparse.SUPPRESS)
     record.set_defaults(handler=cmd_record)
@@ -293,6 +328,8 @@ def build_parser(runtime="claude"):
     record.add_argument("--verdict", required=True, choices=VERDICTS)
     record.add_argument("--dest", choices=DESTS)
     record.add_argument("--summary")
+    record.add_argument("--expect-proof-sha256", help="check-proof hash presented for user approval")
+    add_proof_options(record, required=False)
     return parser
 
 
@@ -306,7 +343,7 @@ def main(argv=None, runtime="claude"):
         except SystemExit:
             return OK
         lines = args.handler(args)
-    except (DistillError, OSError) as e:
+    except (DistillError, VerificationError, OSError) as e:
         print(f"오류: {e}", file=sys.stderr)
         return FAILED
     for line in lines:
