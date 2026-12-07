@@ -24,7 +24,8 @@ def main():
             marker.write_text("Comet ready\n", encoding="utf-8")
     else:
         compile(source.read_text(encoding="utf-8"), str(source), "exec")
-        assert runpy.run_path(str(source))["double"](7) == 14
+        if runpy.run_path(str(source))["double"](7) != 14:
+            raise SystemExit("expected double(7) to return 14")
     print(args.command + " passed")
 
 

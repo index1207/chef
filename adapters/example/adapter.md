@@ -10,6 +10,19 @@
 
 복사 도구는 기존 파일의 내용이 다르거나 링크·특수 노드가 있으면 멈춘다. 파일을 삭제하거나 덮어쓰지 않으므로, 바뀐 메인 소스를 기존 슬롯에 적용하려면 프로젝트의 VCS 동기화 또는 별도의 검토한 갱신 절차를 설정해야 한다. 예제의 `vcs: none`은 P4나 Git 작업 공간을 만드는 기능이 아니다.
 
+## CLI 검증 프리셋
+
+예제 프로젝트 루트에서 `python tools/project.py verify --root .`를 실행한다. `verify passed`가 표준 출력에 나오고 종료 코드는 `0`이다. `double(7)`이 `14`와 다르면 표준 오류에 `expected double(7) to return 14`가 나오고 종료 코드는 `1`이다.
+
+`comet-cli` 프리셋은 같은 명령을 실행한다. PATH에 `python`으로 실행할 수 있는 Python 3.11 이상을 두고, 예제 어댑터를 연결한 활성 미션의 단위에 계획을 등록한다. 아래 명령은 Codex에서 `M1`을 검증하는 예시다.
+
+```text
+python <plugin-root>/chef_cli.py plan save M1 --preset comet-cli --runtime codex
+python <plugin-root>/chef_cli.py verify M1 --runtime codex
+```
+
+`verify`가 알려 주는 로그에서 CLI 출력을, 검증 결과 JSON의 `steps[].exitCode`에서 새로 실행한 단계의 종료 코드를 확인한다. 프리셋은 `src/arithmetic.py`와 `tools/project.py`를 검증 입력으로 기록한다.
+
 ## 런타임과 OS 설정
 
 `adapter.json`의 `runtimes.claude.slots.beforeRun`만 Claude 자동 메모리 디렉터리를 연결한다. Codex·Grok·Hermes에는 이 단계가 상속되지 않는다. Windows는 native junction, macOS·Linux는 directory symlink를 만든다. 올바른 기존 링크는 유지하고, 다른 대상·일반 파일·일반 폴더는 교체하지 않는다.

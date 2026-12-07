@@ -127,7 +127,25 @@
     "grades": [
       "python-pass",
       "doc-only"
-    ]
+    ],
+    "planPresets": {
+      "comet-cli": {
+        "grade": "python-pass",
+        "inputs": ["src/arithmetic.py", "tools/project.py"],
+        "environment": {"target": "comet-cli"},
+        "commands": [
+          {
+            "id": "comet-cli",
+            "argv": ["python", "tools/project.py", "verify", "--root", "."],
+            "cwd": ".",
+            "timeoutSeconds": 30,
+            "reusable": true,
+            "inputs": ["src/arithmetic.py", "tools/project.py"],
+            "outputs": []
+          }
+        ]
+      }
+    }
   },
   "report": {
     "push": false
