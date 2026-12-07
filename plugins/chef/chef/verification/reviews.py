@@ -21,6 +21,7 @@ from chef.verification.contracts import (
     read_json,
     write_json,
 )
+from chef.verification import evidence_access
 from chef.verification.plan import project_path, runtime_key, snapshot
 from chef.verification.receipts import validate_latest, validate_receipt
 
@@ -216,9 +217,9 @@ def record_review(
         raise VerificationError("리뷰 상태와 남은 지적 수가 다름")
     if status == "closed-low" and not findings_input:
         raise VerificationError("closed-low 는 직전 지적을 해소한 findings-input 이 필요함")
+    validate_latest(folder, unit, receipt_path, project=project, settings=settings)
     receipt = read_json(receipt_path)
     validate_receipt(project, folder, unit, receipt, settings=settings)
-    validate_latest(folder, unit, receipt_path)
     report = Path(evidence).resolve()
     if not report.is_file() or not reviewer.strip():
         raise VerificationError("독립 리뷰어 이름과 실제 리뷰 결과 파일이 필요함")
@@ -266,6 +267,7 @@ def record_review(
         review["diagnostics"].append("반복 지적: 원인과 이전 해소 근거를 다시 확인할 것")
     name = f"{unit}-review-{uuid.uuid4().hex}"
     directory = Path(folder) / "verification"
+    record_mode = 0o600 if evidence_access.protection(settings) else 0o666
     start_path, start = pending_review_start(folder, unit, history)
     if start:
         if worker_job and start.get("snapshot") != receipt["snapshot"]:
@@ -291,11 +293,11 @@ def record_review(
         review["copies"] = copy_snapshot_files(project, receipt["snapshot"], copy_store(folder, unit))
     if isinstance(findings_input, dict):
         source = directory / f"{unit}-findings-{uuid.uuid4().hex}.json"
-        write_json(source, findings_input)
+        write_json(source, findings_input, creation_mode=record_mode)
         review.update(findingsSource=str(source.resolve()), findingsSourceHash=file_hash(source))
     path = directory / f"{name}.json"
-    write_json(path, review)
-    write_json(directory / f"{unit}.review.latest.json", {"review": str(path)})
+    write_json(path, review, creation_mode=record_mode)
+    write_json(directory / f"{unit}.review.latest.json", {"review": str(path)}, creation_mode=record_mode)
     return str(path)
 
 
@@ -396,8 +398,12 @@ def pending_review_start(folder, unit, history):
     return str(path.resolve()), start
 
 
-def validate_review(folder, unit, receipt_path, review_path):
-    latest = read_json(Path(folder) / "verification" / f"{unit}.review.latest.json")
+def validate_review(folder, unit, receipt_path, review_path, *, project=None, settings=None):
+    pointer = Path(folder) / "verification" / f"{unit}.review.latest.json"
+    if evidence_access.protection(settings):
+        directory = evidence_access.directory(project, folder, settings)
+        evidence_access.files(directory, pointer, review_path)
+    latest = read_json(pointer)
     if Path(latest.get("review", "")).resolve() != Path(review_path).resolve():
         raise VerificationError("마지막 리뷰 기록이 아님: 이후 리뷰 결과를 먼저 확인할 것")
     review = read_json(review_path)

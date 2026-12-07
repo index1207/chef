@@ -1,6 +1,6 @@
 {
   "name": "chef",
-  "version": "0.14.10",
+  "version": "0.14.11",
   "description": "Grok 역할 파견과 확인 A·B·C를 사용하는 미션·슬롯·피드백 도구와 공통 미션 가드",
   "skills": [
     "./grok/skills/chef-status",

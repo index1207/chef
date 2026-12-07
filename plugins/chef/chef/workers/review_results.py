@@ -28,14 +28,14 @@ OUTPUT = (
 def bind(project, folder, row, settings, kind, path=None):
     if kind not in KINDS:
         raise VerificationError("invalid review kind")
-    latest, _ = receipts.latest_receipt(folder, row["id"])
+    latest, _ = receipts.latest_receipt(folder, row["id"], project=project, settings=settings)
     if not latest:
         raise VerificationError("run verify successfully before dispatching a review")
     path = (Path(project) / path).resolve() if path else Path(latest).resolve()
     directory = Path(folder) / "verification"
     if not inside_real_root(folder, directory) or not inside_real_root(directory, path):
         raise VerificationError("review receipt must stay inside the owned mission verification directory")
-    receipts.validate_latest(folder, row["id"], path)
+    receipts.validate_latest(folder, row["id"], path, project=project, settings=settings)
     before = file_hash(path)
     value = read_json(path)
     receipts.validate_receipt(project, folder, row["id"], value, settings=settings)

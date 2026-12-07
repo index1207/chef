@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timezone
 from contextlib import nullcontext
 
+from chef.guards import evidence as evidence_write_guard
 from chef.guards import questions as question_write_guard
 from chef.guards.allow_once import SharedAllowOnceError, configured_participants, consume_shared_allow_once, shared_once_context, normalize_shared_payload
 from chef.guards.policy import mission_policy_configured, mission_policy_denial
@@ -913,6 +914,13 @@ def _decide(payload, *, marker_mode="", marker_locked=False, marker_snapshot=Non
             return Outcome(deny=denied)
     payload = question_write_guard.resolved_payload(payload)
     outcome = Outcome()
+    try:
+        outcome.deny = evidence_write_guard.write_reason(payload, sys.modules[__name__])
+    except GuardOff as error:
+        if not ambient:
+            outcome.messages.append(f"검증 기록 쓰기 가드 확인 실패: {error}")
+    if outcome.deny:
+        return outcome
     if not ambient:
         outcome.deny = execution_write_reason(payload)
         if outcome.deny:

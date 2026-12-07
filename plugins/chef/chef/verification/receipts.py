@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 from chef.infrastructure.fingerprints import implementation_digest
+from chef.verification import evidence_access
 from chef.verification.contracts import (
     RUNNER_VERSION,
     VerificationError,
@@ -126,6 +127,10 @@ def validate_receipt(project, folder, unit, receipt, plan=None, settings=None):
     if receipt.get("results") != validate_results(project, recorded_plan):
         raise VerificationError("검증 결과 파일이 바뀜")
     log = Path(receipt.get("log", ""))
+    evidence = None
+    if evidence_access.protection(settings):
+        evidence = evidence_access.directory(project, folder, settings)
+        evidence_access.files(evidence, log)
     if not log.is_file() or file_hash(log) != receipt.get("logHash"):
         raise VerificationError("검증 로그가 없거나 바뀜")
     if required or "steps" in receipt:
@@ -142,22 +147,29 @@ def validate_receipt(project, folder, unit, receipt, plan=None, settings=None):
                 raise VerificationError("통과·재사용되지 않은 검증 단계가 있음")
             if index < required_count and (type(step.get("exitCode")) is not int or step["exitCode"] != 0):
                 raise VerificationError("필수 검사의 종료 코드 0 증거가 필요함")
-            validate_step_evidence(project, folder, unit, receipt, step)
+            validate_step_evidence(project, folder, unit, receipt, step, evidence=evidence)
 
 
-def latest_receipt(folder, unit):
-    latest = Path(folder) / "verification" / f"{unit}.latest.json"
+def latest_receipt(folder, unit, *, project=None, settings=None):
+    directory = Path(folder) / "verification"
+    latest = directory / f"{unit}.latest.json"
     if not latest.exists():
         return "", {}
     try:
+        protected = evidence_access.protection(settings)
+        if protected:
+            directory = evidence_access.directory(project, folder, settings)
+            evidence_access.files(directory, latest)
         path = Path(read_json(latest).get("receipt", ""))
+        if protected:
+            evidence_access.files(directory, path)
         receipt = read_json(path)
         return str(path.resolve()), receipt
     except (VerificationError, OSError, TypeError, ValueError):
         return "", {}
 
 
-def valid_receipt_evidence(project, folder, unit, receipt):
+def valid_receipt_evidence(project, folder, unit, receipt, *, evidence=None):
     if (
         receipt.get("schema") != 1
         or receipt.get("unit") != unit
@@ -166,6 +178,8 @@ def valid_receipt_evidence(project, folder, unit, receipt):
     ):
         raise VerificationError("다른 검증 단계의 근거임")
     log = Path(receipt.get("log", ""))
+    if evidence is not None:
+        evidence_access.files(evidence, log)
     if not log.is_file() or file_hash(log) != receipt.get("logHash"):
         raise VerificationError("원본 검증 로그가 없거나 바뀜")
     require_cache_integrity(receipt, receipt.get("cacheIntegrity", {}))
@@ -218,8 +232,8 @@ def require_run_integrity(proof):
         raise VerificationError("검증 실행 중 런타임이 바뀜", "runtime_changed")
 
 
-def validate_step_evidence(project, folder, unit, receipt, step):
-    valid_receipt_evidence(project, folder, unit, receipt)
+def validate_step_evidence(project, folder, unit, receipt, step, *, evidence=None):
+    valid_receipt_evidence(project, folder, unit, receipt, evidence=evidence)
     index = step["index"]
     command = receipt["plan"]["commands"][index]
     require_cache_integrity(receipt, step.get("cacheIntegrity", {}))
@@ -234,10 +248,12 @@ def validate_step_evidence(project, folder, unit, receipt, step):
         raise VerificationError("검증 단계 결과가 바뀜")
     if step.get("status") == "reused":
         source = Path(step.get("sourceReceipt", ""))
+        if evidence is not None:
+            evidence_access.files(evidence, source)
         if not source.is_file() or file_hash(source) != step.get("sourceReceiptHash"):
             raise VerificationError("재사용 원본 검증 기록이 없거나 바뀜")
         original = read_json(source)
-        valid_receipt_evidence(project, folder, unit, original)
+        valid_receipt_evidence(project, folder, unit, original, evidence=evidence)
         source_step = original.get("steps", [])[step["sourceStep"]]
         if (
             source_step.get("status") != "passed"
@@ -246,7 +262,7 @@ def validate_step_evidence(project, folder, unit, receipt, step):
             or source_step.get("results") != step.get("results")
         ):
             raise VerificationError("재사용 단계의 원본 증거가 다름")
-        validate_step_evidence(project, folder, unit, original, source_step)
+        validate_step_evidence(project, folder, unit, original, source_step, evidence=evidence)
 
 
 def step_key(project, folder, unit, plan, before, index, dependency, settings=None):
@@ -368,8 +384,9 @@ def save_receipt(
     policy = policy_settings(project, plan, settings)
     if policy:
         receipt["verificationPolicy"] = policy
-    write_json(receipt_path, receipt)
-    write_json(Path(folder) / "verification" / f"{unit}.latest.json", {"receipt": str(receipt_path)})
+    mode = 0o600 if evidence_access.protection(settings) else 0o666
+    write_json(receipt_path, receipt, creation_mode=mode)
+    write_json(Path(folder) / "verification" / f"{unit}.latest.json", {"receipt": str(receipt_path)}, creation_mode=mode)
     return str(receipt_path), receipt, False
 
 
@@ -388,7 +405,11 @@ def require_fresh_results(project, results, prior):
             raise VerificationError(f"이번 생산 명령에서 결과가 갱신되지 않음: {name}")
 
 
-def validate_latest(folder, unit, receipt_path):
-    latest = read_json(Path(folder) / "verification" / f"{unit}.latest.json")
+def validate_latest(folder, unit, receipt_path, *, project=None, settings=None):
+    path = Path(folder) / "verification" / f"{unit}.latest.json"
+    if evidence_access.protection(settings):
+        directory = evidence_access.directory(project, folder, settings)
+        evidence_access.files(directory, path, receipt_path)
+    latest = read_json(path)
     if Path(latest.get("receipt", "")).resolve() != Path(receipt_path).resolve():
         raise VerificationError("마지막 검증 기록이 아님: 이후 실패·재실행 결과를 먼저 확인할 것")

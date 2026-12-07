@@ -11,12 +11,13 @@ import platform
 import re
 import shutil
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
 
 from chef.infrastructure import locking
-from chef.verification import execution
+from chef.verification import evidence_access, execution
 from chef.verification.execution import tracked_subprocess as subprocess
 from chef.verification import references as reference_bundle
 from chef.verification.contracts import (
@@ -152,25 +153,33 @@ def child_environment(cwd=None):
     return environment
 
 
-def execute_command(project, command, identity, log):
+def execute_command(project, command, identity, log, *, protected=False):
     cwd = project_path(project, command.get("cwd", "."))
-    return subprocess.run(
-        [identity["executable"], *command["argv"][1:]],
-        cwd=cwd,
-        stdin=subprocess.DEVNULL,
-        stdout=log,
-        stderr=subprocess.STDOUT,
-        timeout=command.get("timeoutSeconds", 600),
-        shell=False,
-        env=child_environment(str(cwd)),
-    )
+    # Only the parent keeps a writable handle to the published verification log.
+    capture = tempfile.TemporaryFile() if protected else contextlib.nullcontext(log)
+    with capture as output:
+        try:
+            return subprocess.run(
+                [identity["executable"], *command["argv"][1:]],
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                timeout=command.get("timeoutSeconds", 600),
+                shell=False,
+                env=child_environment(str(cwd)),
+            )
+        finally:
+            if protected:
+                output.seek(0)
+                shutil.copyfileobj(output, log)
 
 
-def require_readiness(project, commands, guard, log):
+def require_readiness(project, commands, guard, log, *, protected=False):
     for command in commands:
         identity = guarded_runtime(project, command, guard)
         try:
-            done = execute_command(project, command, identity, log)
+            done = execute_command(project, command, identity, log, protected=protected)
         except subprocess.TimeoutExpired as error:
             raise VerificationError(str(error), "readiness_timeout") from error
         except OSError as error:
@@ -179,13 +188,19 @@ def require_readiness(project, commands, guard, log):
             raise VerificationError(f"readiness 종료 코드 {done.returncode}", "readiness_exit")
 
 
-def record_failure(project, folder, unit, error, category="plan_invalid"):
-    directory = Path(folder) / "verification"
-    directory.mkdir(exist_ok=True)
+def open_log(path, settings):
+    mode = 0o600 if evidence_access.protection(settings) else 0o666
+    return open(path, "xb", opener=lambda filename, flags: os.open(filename, flags, mode))
+
+
+def record_failure(project, folder, unit, error, category="plan_invalid", *, settings=None):
+    directory = evidence_access.directory(project, folder, settings, writing=True)
     key = f"{unit}-{uuid.uuid4().hex}"
     log_path = directory / f"{key}.log"
-    log_path.write_text(str(error) + "\n", encoding="utf-8")
-    previous_path, previous = latest_receipt(folder, unit)
+    with open_log(log_path, settings) as log:
+        log.write((str(error) + "\n").encode("utf-8"))
+    previous_path, previous = latest_receipt(folder, unit, project=project, settings=settings)
+    failure_policy = {"evidenceProtection": settings["evidenceProtection"]} if evidence_access.protection(settings) else None
     return save_receipt(
         project,
         folder,
@@ -202,6 +217,7 @@ def record_failure(project, folder, unit, error, category="plan_invalid"):
         str(error),
         previous_path,
         previous,
+        settings=failure_policy,
     )
 
 
@@ -231,6 +247,8 @@ def run_request_identity(project, unit, plan, settings):
 
 def _run_owned(project, folder, unit, plan, guard, force, settings):
     try:
+        if evidence_access.protection(settings):
+            evidence_access.directory(project, folder, settings, writing=True)
         if not isinstance(plan, dict):
             raise VerificationError("검증 계획은 객체여야 함", "plan_invalid")
         configured = verification_settings(project, plan, settings)
@@ -243,7 +261,7 @@ def _run_owned(project, folder, unit, plan, guard, force, settings):
                 checked = preflight(project, plan, guard, settings)
                 if checked["status"] == "fail":
                     failure = checked["failure"]
-                    return record_failure(project, folder, unit, failure["message"], failure["category"])
+                    return record_failure(project, folder, unit, failure["message"], failure["category"], settings=settings)
                 job = execution.reserve_job(
                     folder, "verify", {"unit": unit}, restart_completed=True,
                     request_identity=run_request_identity(project, unit, plan, settings),
@@ -274,17 +292,19 @@ def _run_owned(project, folder, unit, plan, guard, force, settings):
     except execution.ExecutionBusy:
         raise
     except VerificationError as error:
-        return record_failure(project, folder, unit, error, error.category)
+        if error.category == "evidence_permissions":
+            raise
+        return record_failure(project, folder, unit, error, error.category, settings=settings)
     except locking.LockBusy as error:
-        return record_failure(project, folder, unit, error, "execution_busy")
+        return record_failure(project, folder, unit, error, "execution_busy", settings=settings)
     except OSError as error:
-        return record_failure(project, folder, unit, error, "preflight")
+        return record_failure(project, folder, unit, error, "preflight", settings=settings)
 
 
 def _run_locked(project, folder, unit, plan, guard, force, readiness, settings):
-    directory = Path(folder) / "verification"
-    directory.mkdir(exist_ok=True)
-    previous_path, previous = latest_receipt(folder, unit)
+    directory = evidence_access.directory(project, folder, settings, writing=True)
+    previous_path, previous = latest_receipt(folder, unit, project=project, settings=settings)
+    protected = directory if evidence_access.protection(settings) else None
     key = f"{unit}-{uuid.uuid4().hex}"
     log_path = directory / f"{key}.log"
     receipt_path = directory / f"{key}.json"
@@ -292,13 +312,13 @@ def _run_locked(project, folder, unit, plan, guard, force, readiness, settings):
     before, runtime, steps = {}, "", []
     cache_integrity = {}
     category, error_text = "", ""
-    with log_path.open("wb") as log:
+    with open_log(log_path, settings) as log:
         try:
             runtimes = [guarded_runtime(project, command, guard) for command in plan["commands"]]
             if readiness:
                 before = snapshot(project, plan["inputs"])
                 runtime = runtime_key(project, plan, settings)
-                require_readiness(project, readiness, guard, log)
+                require_readiness(project, readiness, guard, log, protected=protected is not None)
                 cache_integrity = check_run_integrity(project, plan, before, runtime, settings=settings)
                 require_run_integrity(cache_integrity)
             if previous and not force:
@@ -341,7 +361,7 @@ def _run_locked(project, folder, unit, plan, guard, force, readiness, settings):
                             or old.get("key") != step["key"]
                         ):
                             raise VerificationError("재사용 키가 다름")
-                        validate_step_evidence(project, folder, unit, previous, old)
+                        validate_step_evidence(project, folder, unit, previous, old, evidence=protected)
                         step.update(old)
                         step.update(status="reused", startedAt=utc_now(), finishedAt=utc_now(), seconds=0)
                         if old["status"] == "passed":
@@ -368,7 +388,7 @@ def _run_locked(project, folder, unit, plan, guard, force, readiness, settings):
                 producer_times = result_times(project, owned)
                 try:
                     step["status"] = "failed"
-                    done = execute_command(project, command, runtimes[index], log)
+                    done = execute_command(project, command, runtimes[index], log, protected=protected is not None)
                     step["exitCode"] = done.returncode
                     if done.returncode:
                         raise VerificationError(f"명령 종료 코드 {done.returncode}", "command_exit")

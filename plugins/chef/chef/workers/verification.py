@@ -285,10 +285,18 @@ def publish_supervisor_result(data, path, receipt, reused):
 
 
 def supervisor_result(data, exit_code):
+    from chef.infrastructure import configuration
+    from chef.infrastructure.errors import UsageError
     from chef.verification.contracts import VerificationError, file_hash
     from chef.verification.receipts import validate_latest, validate_receipt
 
     owner = data["owner"]
+    project = data["cwd"]
+    try:
+        located = configuration.locate(project, owner["runtime"])
+        settings = configuration.read_adapter(located.adapter_path, owner["runtime"]).get("verify") or {}
+    except UsageError as error:
+        raise VerificationError(str(error)) from error
     target = Path(supervisor_result_path(data))
     binding = owner["verification"]
     folder = (Path(owner["state"]) / owner["mission"]).resolve(strict=True)
@@ -308,9 +316,14 @@ def supervisor_result(data, exit_code):
             or result["status"] not in ("pass", "fail") or result["status"] != receipt.get("status")
             or (exit_code == 0) != (result["status"] == "pass") or type(result["reused"]) is not bool):
         raise VerificationError("supervised verification receipt has conflicting owner, unit or outcome")
-    validate_latest(folder, binding["unit"], path)
+    validate_latest(folder, binding["unit"], path, project=project, settings=settings)
     if result["status"] == "pass":
-        validate_receipt(data["cwd"], folder, binding["unit"], receipt)
+        validate_receipt(project, folder, binding["unit"], receipt, settings=settings)
+    else:
+        from chef.verification import evidence_access
+        if evidence_access.protection(settings):
+            evidence = evidence_access.directory(project, folder, settings)
+            evidence_access.files(evidence, receipt.get("log", ""))
     if not isinstance(receipt.get("log"), str) or not receipt["log"]:
         raise VerificationError("supervised verification log path is missing")
     log = Path(receipt["log"])

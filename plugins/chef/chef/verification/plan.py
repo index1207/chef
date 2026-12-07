@@ -10,6 +10,7 @@ from pathlib import Path
 
 from chef.infrastructure.fingerprints import implementation_digest
 from chef.infrastructure.process import tool_search_path
+from chef.verification import evidence_access
 from chef.verification import references as reference_bundle
 from chef.verification.contracts import (
     WINDOWS_RESERVED_NAMES,
@@ -460,6 +461,8 @@ def policy_settings(project, plan, settings=None):
     configured = verification_settings(project, plan, settings)
     grade = plan.get("grade")
     policy = {}
+    if evidence_access.protection(settings):
+        policy["evidenceProtection"] = settings["evidenceProtection"]
     if configured["resourceDir"]:
         policy.update(resourceDir=configured["resourceDir"], resources={grade: configured["resources"]})
     if configured["readiness"]:

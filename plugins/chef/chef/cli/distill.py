@@ -7,9 +7,12 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from chef.guards.adapters import state_dir_of
+from chef.infrastructure import configuration
+from chef.infrastructure.errors import UsageError
 from chef.locations import PLUGIN_ROOT
 from chef.runtimes.grok import transcript as grok_transcript
-from chef.verification import check_proof
+from chef.verification import check_proof, evidence_access
 from chef.verification.contracts import VerificationError, digest
 
 OK = 0
@@ -263,7 +266,7 @@ def cmd_record(args):
     if args.verdict == VERDICT_APPLIED and args.dest == "project":
         if any(value is None for value in fields) or not args.expect_proof_sha256:
             raise DistillError("project 반영 기록에는 check-proof 근거와 --expect-proof-sha256 이 필요함")
-        proof_sha = digest(check_proof.assess(*fields))
+        proof_sha = digest(assess_check(args, fields))
         if args.expect_proof_sha256 != proof_sha:
             raise DistillError("check-proof 근거가 승인 때와 다름")
         summary += f" [check-proof:{proof_sha}]"
@@ -289,12 +292,27 @@ def proof_values(args):
     return args.normal, args.violation, args.check, args.fixture, args.violation_exit, args.diagnostic
 
 
+def assess_check(args, fields):
+    try:
+        located = configuration.locate(args.project, args.runtime)
+    except UsageError as error:
+        if args.project:
+            raise DistillError(str(error)) from error
+        return check_proof.assess(*fields)
+    adapter = configuration.read_adapter(located.adapter_path, args.runtime)
+    if not evidence_access.protection(adapter.get("verify")):
+        return check_proof.assess(*fields)
+    return check_proof.assess(*fields, project=located.project, state=state_dir_of(located.project, adapter),
+                              settings=adapter.get("verify"))
+
+
 def cmd_check_proof(args):
-    proof = check_proof.assess(*proof_values(args))
+    proof = assess_check(args, proof_values(args))
     return [json.dumps({**proof, "proofSha256": digest(proof)}, ensure_ascii=False)]
 
 
 def add_proof_options(parser, *, required):
+    parser.add_argument("--project", help="project with the adapter that owns the verification evidence")
     parser.add_argument("--normal", required=required, help="normal verification receipt")
     parser.add_argument("--violation", required=required, help="violation verification receipt")
     parser.add_argument("--check", required=required, help="verification command id")
@@ -343,7 +361,7 @@ def main(argv=None, runtime="claude"):
         except SystemExit:
             return OK
         lines = args.handler(args)
-    except (DistillError, VerificationError, OSError) as e:
+    except (DistillError, UsageError, VerificationError, OSError) as e:
         print(f"오류: {e}", file=sys.stderr)
         return FAILED
     for line in lines:

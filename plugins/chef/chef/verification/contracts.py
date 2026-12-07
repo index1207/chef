@@ -71,8 +71,8 @@ INSPECT_ITEMS = 8
 INSPECT_CHARS = 240
 
 
-def write_json(path, value):
-    atomic_write_json(path, value, newline=None, creation_mode=0o666)
+def write_json(path, value, *, creation_mode=0o666):
+    atomic_write_json(path, value, newline=None, creation_mode=creation_mode)
 
 
 def utc_now():

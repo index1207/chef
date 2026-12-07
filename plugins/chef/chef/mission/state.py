@@ -125,7 +125,7 @@ from chef.mission import review_dispatch
 from chef.mission import review_worker
 from chef.questions import records as question_records
 from chef.runtimes.grok import transcript as grok_transcript
-from chef.verification import execution
+from chef.verification import evidence_access, execution
 from chef.verification import plan_policy
 from chef.verification import references as reference_bundle
 from chef.verification import runner as verification
@@ -768,6 +768,9 @@ def cmd_verify(ctx, args):
 
     require_folder(ctx)
     require_unit(read_table(ctx.path(UNITS_FILE), UNIT_HEADER), args.id)
+    settings = ctx.adapter.get("verify")
+    if evidence_access.protection(settings):
+        evidence_access.directory(ctx.project, ctx.folder, settings, writing=True)
     with execution.unit_execution_lock(ctx.folder, args.id):
         bound = supervisor_plan(ctx, args)
         try:
@@ -780,7 +783,7 @@ def cmd_verify(ctx, args):
             category = error.category
             if category == "result_invalid":
                 category = "plan_invalid"
-            verification.record_failure(ctx.project, ctx.folder, args.id, error, category)
+            verification.record_failure(ctx.project, ctx.folder, args.id, error, category, settings=settings)
             raise
 
         path, receipt, reused = verification.run(
@@ -790,7 +793,7 @@ def cmd_verify(ctx, args):
             plan,
             verification_guard(ctx),
             args.force or getattr(args, "coordinator", False),
-            settings=ctx.adapter.get("verify"),
+            settings=settings,
             unit_lock_held=True,
         )
         if bound is not None:
@@ -937,11 +940,12 @@ def complete_unit(ctx, args):
     if row["status"] not in ("doing", "done"):
         raise StateError("doing 마일스톤만 완료할 수 있음")
     require_text("--done-evidence", args.done_evidence)
+    settings = ctx.adapter.get("verify") or {}
+    verification.validate_latest(ctx.folder, args.id, args.receipt, project=ctx.project, settings=settings)
     receipt = verification.read_json(args.receipt)
     verification.validate_receipt(
-        ctx.project, ctx.folder, args.id, receipt, settings=ctx.adapter.get("verify") or {}
+        ctx.project, ctx.folder, args.id, receipt, settings=settings
     )
-    verification.validate_latest(ctx.folder, args.id, args.receipt)
     if receipt.get("plan", {}).get("unitBrief") != {name: row[name] for name in EDITABLE_FIELDS}:
         raise StateError("검증 이후 브리프·완료 조건이 바뀜")
     contract = unit_contracts.binding(ctx.folder, row)
@@ -949,7 +953,7 @@ def complete_unit(ctx, args):
         raise StateError("검증 이후 unit contract version 이 바뀜; reverification needed")
     if receipt.get("grade") not in (ctx.adapter.get("verify") or {}).get("grades", []):
         raise StateError("검증 등급이 현재 어댑터와 다름")
-    verification.validate_review(ctx.folder, args.id, args.receipt, args.review)
+    verification.validate_review(ctx.folder, args.id, args.receipt, args.review, project=ctx.project, settings=settings)
     evidence = clean(
         f"receipt={os.path.abspath(args.receipt)} review={os.path.abspath(args.review)} done={args.done_evidence}"
     )

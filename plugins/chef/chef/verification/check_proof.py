@@ -2,15 +2,28 @@
 
 from pathlib import Path
 
+from chef.verification import evidence_access
 from chef.verification.contracts import RUNNER_VERSION, VerificationError, digest, read_json
 from chef.verification.inspection import inspect_receipt_structure
 from chef.verification.plan import project_path, step_inputs
 from chef.verification.receipts import valid_receipt_evidence
 
 
-def execution(path, check, status, exit_code):
+def execution(path, check, status, exit_code, project, state, settings):
+    protected = evidence_access.protection(settings)
+    evidence = None
+    if protected:
+        path = Path(path).absolute()
+        mission = path.parent.parent
+        if mission.parent != Path(state).absolute():
+            raise VerificationError("proof receipts must belong to the project's protected mission state")
+        evidence = evidence_access.directory(project, mission, settings)
+        evidence_access.files(evidence, path)
     receipt = read_json(path)
     inspect_receipt_structure(receipt)
+    protected_receipt = evidence_access.protection(receipt.get("verificationPolicy"))
+    if protected != protected_receipt:
+        raise VerificationError("proof receipts must match the current evidence policy; use the project adapter and rerun verify")
     if receipt.get("runnerVersion") != RUNNER_VERSION or receipt["status"] != status:
         raise VerificationError(f"expected a current-format {status} receipt for {check!r}")
     commands = receipt["plan"].get("commands", [])
@@ -24,7 +37,8 @@ def execution(path, check, status, exit_code):
         raise VerificationError("violation proof must show a deliberate check failure")
     if not all(receipt.get(field) for field in ("project", "mission", "unit", "runner")):
         raise VerificationError("check receipt is missing its project, mission, unit or runner")
-    valid_receipt_evidence(receipt["project"], receipt["mission"], receipt["unit"], receipt)
+    valid_receipt_evidence(project if protected else receipt["project"],
+                           mission if protected else receipt["mission"], receipt["unit"], receipt, evidence=evidence)
     return receipt
 
 
@@ -33,11 +47,11 @@ def has_diagnostic(receipt, diagnostic):
         return any(line.rstrip("\r\n") == diagnostic for line in stream)
 
 
-def assess(normal_path, violation_path, check, fixture, violation_exit, diagnostic):
+def assess(normal_path, violation_path, check, fixture, violation_exit, diagnostic, *, project=None, state=None, settings=None):
     if not 1 <= violation_exit <= 255 or not diagnostic.strip() or "\n" in diagnostic or "\r" in diagnostic:
         raise VerificationError("provide a positive violation exit code and one expected diagnostic line")
-    normal = execution(normal_path, check, "pass", 0)
-    violation = execution(violation_path, check, "fail", violation_exit)
+    normal = execution(normal_path, check, "pass", 0, project, state, settings)
+    violation = execution(violation_path, check, "fail", violation_exit, project, state, settings)
     if any(normal[field] != violation[field] for field in ("project", "mission", "unit", "plan", "runner")):
         raise VerificationError("normal and violation runs must use the same unit, plan and tools")
     project = normal["project"]
@@ -51,6 +65,9 @@ def assess(normal_path, violation_path, check, fixture, violation_exit, diagnost
     if (diagnostic == violation["error"] or has_diagnostic(normal, diagnostic)
             or not has_diagnostic(violation, diagnostic)):
         raise VerificationError("the expected diagnostic must occur only in the violation log")
-    return {"check": check, "fixture": path, "diagnostic": diagnostic, "planSha256": digest(normal["plan"]),
-            "normal": {"exitCode": 0, "receiptDigest": digest(normal)},
-            "violation": {"exitCode": violation_exit, "receiptDigest": digest(violation)}}
+    proof = {"check": check, "fixture": path, "diagnostic": diagnostic, "planSha256": digest(normal["plan"]),
+             "normal": {"exitCode": 0, "receiptDigest": digest(normal)},
+             "violation": {"exitCode": violation_exit, "receiptDigest": digest(violation)}}
+    if evidence_access.protection(settings):
+        proof["evidenceProtection"] = settings["evidenceProtection"]
+    return proof

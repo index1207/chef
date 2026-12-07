@@ -261,16 +261,18 @@ def observe(project, slot, runtime, mission=""):
             completed = bool(units) and all(unit["status"] == "done" for unit in units)
             for unit in units:
                 directory = folder / "verification"
-                receipt = verification.read_json(directory / f"{unit['id']}.latest.json")["receipt"]
+                settings = adapter.get("verify") or {}
+                receipt, value = verification.latest_receipt(folder, unit["id"], project=result["path"], settings=settings)
+                verification.validate_latest(folder, unit["id"], receipt, project=result["path"], settings=settings)
                 review = verification.read_json(directory / f"{unit['id']}.review.latest.json")["review"]
                 verification.validate_receipt(
                     result["path"],
                     folder,
                     unit["id"],
-                    verification.read_json(receipt),
-                    settings=adapter.get("verify") or {},
+                    value,
+                    settings=settings,
                 )
-                verification.validate_review(folder, unit["id"], receipt, review)
+                verification.validate_review(folder, unit["id"], receipt, review, project=result["path"], settings=settings)
             result["completed"] = completed
     return result
 

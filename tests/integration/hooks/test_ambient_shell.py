@@ -101,6 +101,20 @@ def test_unrecognized_native_shell_input_is_left_to_the_host(project):
     assert mission.render_output(mission.decide(payload)) == {}
 
 
+def test_verification_evidence_is_reserved_for_bundled_commands(project):
+    evidence = project / "state/fixture/verification"
+    evidence.mkdir()
+    log = evidence / "check.log"
+    for runtime in ("claude", "codex", "grok", "hermes"):
+        shell = shell_payload(project, runtime, f'echo sample > "{log}"')
+        edit = {**shell, "tool_name": "Write", "tool_input": {"file_path": str(log)}}
+        for payload in (shell, edit):
+            assert "verification files" in mission.decide(payload).deny, runtime
+        assert not mission.decide(shell_payload(project, runtime, f'cat "{log}"')).deny, runtime
+        assert not mission.decide(shell_payload(project, runtime, 'echo sample > "notes.txt"')).deny, runtime
+    assert not log.exists()
+
+
 def test_ambiguous_shell_event_cannot_authorize_a_mission_transition(project, monkeypatch):
     from chef.mission import transitions
 
